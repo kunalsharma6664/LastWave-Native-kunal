@@ -533,7 +533,7 @@ dependencies {
 
     // Low-latency native output. Version 1.10 remains API-compatible with the
     // requested Oboe 1.8+ baseline and exposes its CMake target through Prefab.
-    implementation("com.google.oboe:oboe:1.10.0")
+    implementation("com.google.oboe:oboe:1.11.2")
 
     // InnerTubeX is invoked through the compatibility adapter because its
     // current release is built with a newer Kotlin metadata version than the
