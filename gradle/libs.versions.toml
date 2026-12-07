@@ -27,7 +27,7 @@ innerTubeX = "0.11.2"
 jsoup = "1.18.3"
 wearCompose = "1.5.0"
 wearComposeMaterial3 = "1.5.0"
-playServicesWearable = "18.2.0"
+playServicesWearable = "20.0.1"
 wearTiles = "1.4.1"
 wearWatchface = "1.2.1"
 
