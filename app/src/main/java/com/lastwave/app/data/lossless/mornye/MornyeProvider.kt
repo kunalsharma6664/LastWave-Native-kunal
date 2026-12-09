@@ -3,8 +3,11 @@ package com.lastwave.app.data.lossless.mornye
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
 import android.util.Log
+import android.widget.Toast
 import com.lastwave.app.data.lossless.LosslessAudioStream
 import com.lastwave.app.data.lossless.LosslessMusicApi
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -46,6 +49,11 @@ private data class TrackCandidate(
     val maxBits: Int = 0,
 )
 
+private data class SessionAttempt(
+    val session: MornyeSession?,
+    val openedBrowser: Boolean,
+)
+
 @Singleton
 class MornyeProvider @Inject constructor(
     @ApplicationContext private val appContext: Context,
@@ -68,6 +76,10 @@ class MornyeProvider @Inject constructor(
     private var healthMap: Map<String, Boolean> = emptyMap()
     @Volatile
     private var healthReached = false
+    @Volatile
+    private var lastHttpError: String? = null
+    @Volatile
+    private var lastDebugToastMs = 0L
 
     private val prefs get() = appContext.getSharedPreferences(MornyeConfigSync.PREFS_NAME, Context.MODE_PRIVATE)
 
@@ -81,14 +93,20 @@ class MornyeProvider @Inject constructor(
         val cfg = configSync.getConfig(forceRefresh = false)
         if (!cfg.enabled) return@withContext null
 
+        lastHttpError = null
+        var authAllowed = allowInteractiveAuth
+        var anyConnected = false
+        var qobuzMatch: TrackCandidate? = null
+        var qobuzSession: MornyeSession? = null
+
         val wantsHiRes = preferredQuality == LosslessMusicApi.QUALITY_MAX_HI_RES ||
             preferredQuality == LosslessMusicApi.QUALITY_HI_RES_96
         val wantsLossy = preferredQuality == LosslessMusicApi.QUALITY_MP3_320 ||
             preferredQuality == LosslessMusicApi.QUALITY_DATA_SAVER
 
         if (wantsLossy) {
-            // Let standard quality tiers use Tidal AAC if paired, otherwise fall through
-            val tidalSession = ensureSession(cfg, "tidal", allowInteractiveAuth) ?: return@withContext null
+            val tAttempt = ensureSession(cfg, "tidal", authAllowed)
+            val tidalSession = tAttempt.session ?: return@withContext null
             val ti = findTidalTrack(cfg, title, artist, expectedDurationSeconds) ?: return@withContext null
             val q = if (preferredQuality == LosslessMusicApi.QUALITY_DATA_SAVER) "LOW" else "HIGH"
             return@withContext fetchTidalStream(cfg, tidalSession, ti.id, listOf(q), expectedDurationSeconds)
@@ -96,24 +114,31 @@ class MornyeProvider @Inject constructor(
 
         val durationMs = expectedDurationSeconds?.takeIf { it > 0 }?.times(1000L)
 
-        // 1. Qobuz 24-bit first when Hi-Res is requested (matches Mornye's exact cascade)
+        // 1. Qobuz 24-bit first when Hi-Res is requested
         if (wantsHiRes && isServiceUp(cfg, "qobuz")) {
-            val qSession = ensureSession(cfg, "qobuz", allowInteractiveAuth)
-            if (qSession != null) {
-                val qTrack = findQobuzTrack(cfg, qSession, title, artist, expectedDurationSeconds)
-                val cdOnly = qTrack != null && (qTrack.hires == false || (qTrack.maxBits in 1..16))
-                if (qTrack != null && !cdOnly) {
-                    fetchQobuzStream(cfg, qSession, qTrack.id, listOf("hi-res-max", "hi-res"), durationMs)?.let {
+            val qAttempt = ensureSession(cfg, "qobuz", authAllowed)
+            if (qAttempt.openedBrowser) authAllowed = false
+            qobuzSession = qAttempt.session
+            if (qobuzSession != null) {
+                anyConnected = true
+                qobuzMatch = findQobuzTrack(cfg, qobuzSession, title, artist, expectedDurationSeconds)
+                val cdOnly = qobuzMatch != null && (qobuzMatch.hires == false || (qobuzMatch.maxBits in 1..16))
+                if (qobuzMatch != null && !cdOnly) {
+                    fetchQobuzStream(cfg, qobuzSession, qobuzMatch.id, listOf("hi-res-max", "hi-res"), durationMs)?.let {
                         return@withContext it
                     }
                 }
             }
         }
 
-        // 2. Tidal Hi-Res / CD Lossless
+        // 2. Tidal Hi-Res / CD Lossless (only prompt browser auth here if Qobuz didn't already find a playable CD track)
         if (isServiceUp(cfg, "tidal")) {
-            val tSession = ensureSession(cfg, "tidal", allowInteractiveAuth)
+            val allowTidalPrompt = authAllowed && (qobuzMatch == null || qobuzSession == null)
+            val tAttempt = ensureSession(cfg, "tidal", allowTidalPrompt)
+            if (tAttempt.openedBrowser) authAllowed = false
+            val tSession = tAttempt.session
             if (tSession != null) {
+                anyConnected = true
                 val tTrack = findTidalTrack(cfg, title, artist, expectedDurationSeconds)
                 if (tTrack != null) {
                     val tiers = if (wantsHiRes && tTrack.hires != false) {
@@ -130,9 +155,12 @@ class MornyeProvider @Inject constructor(
 
         // 3. Qobuz CD Lossless fallback
         if (isServiceUp(cfg, "qobuz")) {
-            val qSession = ensureSession(cfg, "qobuz", allowInteractiveAuth)
+            val qSession = qobuzSession ?: ensureSession(cfg, "qobuz", authAllowed).also {
+                if (it.openedBrowser) authAllowed = false
+            }.session
             if (qSession != null) {
-                val qTrack = findQobuzTrack(cfg, qSession, title, artist, expectedDurationSeconds)
+                anyConnected = true
+                val qTrack = qobuzMatch ?: findQobuzTrack(cfg, qSession, title, artist, expectedDurationSeconds)
                 if (qTrack != null) {
                     fetchQobuzStream(cfg, qSession, qTrack.id, listOf("cd"), durationMs)?.let {
                         return@withContext it
@@ -141,6 +169,9 @@ class MornyeProvider @Inject constructor(
             }
         }
 
+        if (anyConnected) {
+            debugToast(lastHttpError ?: "Mornye: no track match for '$title'")
+        }
         null
     }
 
@@ -175,13 +206,23 @@ class MornyeProvider @Inject constructor(
         }
     }
 
+    private fun debugToast(message: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastDebugToastMs < 8_000L) return
+        lastDebugToastMs = now
+        Log.w(TAG, message)
+        Handler(Looper.getMainLooper()).post {
+            Toast.makeText(appContext, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // ── Session Management & Bootstrap ───────────────────────────────────────
 
     private suspend fun ensureSession(
         cfg: MornyeConfig,
         kind: String,
         allowInteractiveAuth: Boolean,
-    ): MornyeSession? {
+    ): SessionAttempt {
         val existing = getSavedSession(appContext, kind)
         if (existing != null) {
             val expMs = parseIsoMs(existing.expiresAt)
@@ -189,15 +230,10 @@ class MornyeProvider @Inject constructor(
                 if (expMs > 0L && expMs - System.currentTimeMillis() < cfg.refreshAheadMs) {
                     refreshSessionIfPossible(cfg, kind, existing)
                 }
-                return getSavedSession(appContext, kind) ?: existing
+                return SessionAttempt(getSavedSession(appContext, kind) ?: existing, openedBrowser = false)
             }
         }
-
-        // Attempt silent bootstrap first
-        val bootstrapped = tryBootstrap(cfg, kind, allowInteractiveAuth)
-        if (bootstrapped != null) return bootstrapped
-
-        return null
+        return tryBootstrap(cfg, kind, allowInteractiveAuth)
     }
 
     private fun refreshSessionIfPossible(cfg: MornyeConfig, kind: String, session: MornyeSession) {
@@ -218,27 +254,28 @@ class MornyeProvider @Inject constructor(
         cfg: MornyeConfig,
         kind: String,
         allowInteractiveAuth: Boolean,
-    ): MornyeSession? {
+    ): SessionAttempt {
         val id = getOrCreateInstallId(appContext, kind)
         val appVer = cfg.appVersionOf(kind)
         val url = "${cfg.zarzBase}/bootstrap?app_version=${enc(appVer)}&install_id=${enc(id)}"
-        val resp = executeHttp("GET", url, null, mapOf("User-Agent" to "SpotiFLAC-Mobile/$appVer"))
-        val json = resp?.json ?: return null
+        val resp = executeHttp("GET", url, null, mapOf("User-Agent" to cfg.userAgent))
+        val json = resp?.json ?: return SessionAttempt(null, openedBrowser = false)
         if (resp.code !in 200..299) {
-            // Version might have rotated on Codeberg; force a sync for next call
+            lastHttpError = "Mornye $kind bootstrap HTTP ${resp.code}"
             configSync.getConfig(forceRefresh = true)
-            return null
+            return SessionAttempt(null, openedBrowser = false)
         }
 
         if (saveSessionFromJson(appContext, kind, json, id, keepMissing = false)) {
-            return getSavedSession(appContext, kind)
+            return SessionAttempt(getSavedSession(appContext, kind), openedBrowser = false)
         }
 
-        if (!allowInteractiveAuth) return null
+        if (!allowInteractiveAuth) return SessionAttempt(null, openedBrowser = false)
 
-        // Cooldown so we don't spam browser tabs while user is completing the check
         val lastOpened = prefs.getLong("challenge_opened_at_$kind", 0L)
-        if (System.currentTimeMillis() - lastOpened < 180_000L) return null
+        if (System.currentTimeMillis() - lastOpened < 90_000L) {
+            return SessionAttempt(null, openedBrowser = false)
+        }
 
         var state = randomHex(16)
         val given = json.optStr("auth_url").ifBlank { json.optStr("challenge_url") }
@@ -254,7 +291,7 @@ class MornyeProvider @Inject constructor(
             json.optStr("challenge_id").isNotBlank() -> {
                 "${cfg.zarzBase}/challenge?id=${enc(json.optStr("challenge_id"))}&cb=${enc(callback)}"
             }
-            else -> return null
+            else -> return SessionAttempt(null, openedBrowser = false)
         }
 
         prefs.edit()
@@ -264,13 +301,16 @@ class MornyeProvider @Inject constructor(
             .apply()
 
         Log.i(TAG, "Opening one-time Mornye verification for $kind")
-        runCatching {
+        val launched = runCatching {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(challengeUrl)).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             appContext.startActivity(intent)
-        }.onFailure { Log.w(TAG, "Unable to launch Mornye challenge browser: ${it.message}") }
-        return null
+            true
+        }.onFailure {
+            Log.w(TAG, "Unable to launch Mornye challenge browser: ${it.message}")
+        }.getOrDefault(false)
+        return SessionAttempt(null, openedBrowser = launched)
     }
 
     // ── Health & Signed Gateway Calls ────────────────────────────────────────
@@ -313,8 +353,11 @@ class MornyeProvider @Inject constructor(
         val resp = executeHttp(method, "${cfg.zarzBase}$path", body, headers) ?: return null
         if (resp.code in 200..299) return resp.json ?: JSONObject()
 
+        val cleanPath = path.substringBefore('?')
         val code = resp.json?.optStr("code").orEmpty().uppercase(Locale.ROOT)
         val origin = resp.json?.optStr("origin").orEmpty().lowercase(Locale.ROOT)
+        lastHttpError = "Mornye $kind HTTP ${resp.code} $cleanPath${if (code.isNotBlank()) " ($code)" else ""}"
+
         if ((resp.code == 401 && origin == "gateway" && code == "SESSION_INVALID") ||
             (resp.code == 428 && code == "VERIFY_REQUIRED")
         ) {
@@ -323,7 +366,7 @@ class MornyeProvider @Inject constructor(
             val refreshedCfg = configSync.getConfig(forceRefresh = true)
             tryBootstrap(refreshedCfg, kind, allowInteractiveAuth = true)
         } else {
-            Log.w(TAG, "Mornye $kind HTTP ${resp.code} on $path: ${resp.json?.optStr("error")}")
+            Log.w(TAG, "Mornye $kind HTTP ${resp.code} on $cleanPath: ${resp.json?.optStr("error") ?: resp.text.take(120)}")
         }
         return null
     }
@@ -358,16 +401,19 @@ class MornyeProvider @Inject constructor(
 
         val queries = matchingQueries(title, artist)
         for (q in queries) {
-            // Public Qobuz search first
-            val ts = (System.currentTimeMillis() / 1000L).toString()
-            val sig = md5Hex("tracksearchlimit20query$q$ts${cfg.qobuzSecret}")
-            val publicUrl = "${cfg.qobuzApi}/track/search?query=${enc(q)}&limit=20&app_id=${cfg.qobuzId}&request_ts=$ts&request_sig=$sig"
-            val pubResp = executeHttp("GET", publicUrl, null, mapOf("User-Agent" to cfg.userAgent))
+            // 1. Direct Qobuz metadata search with X-App-Id
+            val publicUrl = "${cfg.qobuzApi}/track/search?query=${enc(q)}&limit=20&app_id=${cfg.qobuzId}"
+            val pubResp = executeHttp(
+                "GET",
+                publicUrl,
+                null,
+                mapOf("User-Agent" to cfg.userAgent, "X-App-Id" to cfg.qobuzId),
+            )
             var hit = pickQobuzHit(pubResp?.json, title, artist, expectedDurationSeconds)
 
-            // Fallback to Zarz signed Qobuz metadata search
+            // 2. Fallback to Zarz signed Qobuz metadata search (alphabetical query params)
             if (hit == null) {
-                val path = "/qbz/track/search?query=${enc(q)}&limit=20&offset=0&app_id=${cfg.qobuzMetadataId}"
+                val path = "/qbz/track/search?app_id=${cfg.qobuzMetadataId}&limit=20&offset=0&query=${enc(q)}"
                 val signedResp = signedJson(cfg, "qobuz", session, "GET", path, null)
                 hit = pickQobuzHit(signedResp, title, artist, expectedDurationSeconds)
             }
@@ -396,12 +442,13 @@ class MornyeProvider @Inject constructor(
             val item = arr.optJSONObject(i) ?: continue
             val id = item.optStr("id")
             if (id.isBlank()) continue
-            val itemTitle = buildVersionedTitle(item.optStr("title"), item.optStr("version"))
+            val rawTitle = item.optStr("title")
+            val versionedTitle = buildVersionedTitle(rawTitle, item.optStr("version"))
             val itemArtist = item.optJSONObject("performer")?.optStr("name")
                 ?.ifBlank { item.optJSONObject("album")?.optJSONObject("artist")?.optStr("name").orEmpty() }
                 .orEmpty()
             val durSec = item.optInt("duration", 0)
-            if (!matchesTrack(itemTitle, itemArtist, durSec, title, artist, expectedDurationSec)) continue
+            if (!matchesTrack(rawTitle, versionedTitle, itemArtist, durSec, title, artist, expectedDurationSec)) continue
             val bits = item.optInt("maximum_bit_depth", 0)
             val hires = if (item.has("hires_streamable")) item.optBoolean("hires_streamable", true) else null
             if (best == null || bits > best.maxBits) {
@@ -429,7 +476,10 @@ class MornyeProvider @Inject constructor(
                 .put("url", trackUrl)
             val o = signedJson(cfg, "qobuz", session, "POST", "/dl/qbz", payload, mapOf("X-Zarz-Ticket" to ticketId))
                 ?: continue
-            if (o.optBoolean("success", true) == false || o.optStr("error").isNotBlank()) continue
+            if (o.optBoolean("success", true) == false || o.optStr("error").isNotBlank()) {
+                lastHttpError = "Mornye qobuz error: ${o.optStr("error").ifBlank { "rejected" }}"
+                continue
+            }
             val data = o.optJSONObject("data") ?: JSONObject()
             if (isPreview(o, expectedDurationMs) || isPreview(data, expectedDurationMs)) continue
             val url = sequenceOf(
@@ -478,7 +528,7 @@ class MornyeProvider @Inject constructor(
 
         val queries = matchingQueries(title, artist)
         for (q in queries) {
-            val url = "${cfg.tidalApi}/search/tracks?query=${enc(q)}&limit=8&countryCode=US&locale=en_US&deviceType=BROWSER"
+            val url = "${cfg.tidalApi}/search/tracks?query=${enc(q)}&limit=10&countryCode=US&locale=en_US&deviceType=BROWSER"
             val resp = executeHttp(
                 "GET",
                 url,
@@ -492,10 +542,11 @@ class MornyeProvider @Inject constructor(
                 if (item.has("streamReady") && !item.optBoolean("streamReady", true)) continue
                 val id = item.optStr("id")
                 if (id.isBlank()) continue
-                val itemTitle = buildVersionedTitle(item.optStr("title"), item.optStr("version"))
+                val rawTitle = item.optStr("title")
+                val versionedTitle = buildVersionedTitle(rawTitle, item.optStr("version"))
                 val itemArtist = extractTidalArtist(item)
                 val durSec = item.optInt("duration", 0)
-                if (!matchesTrack(itemTitle, itemArtist, durSec, title, artist, expectedDurationSeconds)) continue
+                if (!matchesTrack(rawTitle, versionedTitle, itemArtist, durSec, title, artist, expectedDurationSeconds)) continue
                 val quality = item.optStr("audioQuality")
                 val tags = item.optJSONObject("mediaMetadata")?.optJSONArray("tags")
                 var hasHiResTag = false
@@ -638,7 +689,8 @@ class MornyeProvider @Inject constructor(
     }
 
     private fun matchesTrack(
-        foundTitle: String,
+        foundRawTitle: String,
+        foundVersionedTitle: String,
         foundArtist: String,
         foundDurationSec: Int,
         expectedTitle: String,
@@ -646,23 +698,49 @@ class MornyeProvider @Inject constructor(
         expectedDurationSec: Int?,
     ): Boolean {
         val wantTitle = matchingTitle(expectedTitle)
-        if (wantTitle.isBlank() || matchingTitle(foundTitle) != wantTitle) return false
+        if (wantTitle.isBlank()) return false
+
+        val rawFold = matchingTitle(foundRawTitle)
+        val verFold = matchingTitle(foundVersionedTitle)
+
+        // Reject unwanted mix/live/karaoke variants unless explicitly requested
+        val blockedVariant = listOf("karaoke", "instrumental", "live", "remix", "acoustic", "slowed", "sped up")
+        val wantFoldFull = matchingFold(expectedTitle)
+        val foundFoldFull = matchingFold(foundVersionedTitle)
+        for (kw in blockedVariant) {
+            val foundHas = Regex("""\b${Regex.escape(kw)}\b""").containsMatchIn(foundFoldFull)
+            val wantHas = Regex("""\b${Regex.escape(kw)}\b""").containsMatchIn(wantFoldFull)
+            if (foundHas && !wantHas) return false
+        }
+
+        val titleOk = (rawFold == wantTitle) || (verFold == wantTitle)
+        if (!titleOk) return false
+
         if (!matchingArtists(expectedArtist, foundArtist)) return false
         if (expectedDurationSec != null && expectedDurationSec > 0 && foundDurationSec > 0) {
             if (expectedDurationSec > 45 && foundDurationSec <= 35) return false
-            if (abs(expectedDurationSec - foundDurationSec) > 10) return false
+            if (abs(expectedDurationSec - foundDurationSec) > 12) return false
         }
         return true
     }
 
     private fun stripAnnotations(value: String): String {
-        return Regex("""[([]\s*(?:(?:feat\.?|ft\.?|featuring|with)\s+[^)\]]+|from\s+["“][^)\]]+["”]\s*)[)\]]""", RegexOption.IGNORE_CASE)
-            .replace(value) { m ->
-                val ann = m.value
-                if (Regex("""^[([]\s*with\b""", RegexOption.IGNORE_CASE).containsMatchIn(ann) &&
-                    Regex("""\b(?:mix|remix|live|acoustic|demo|instrumental|karaoke|edit|extended|slowed|sped|clean|explicit|radio|version|mono|stereo)\b""", RegexOption.IGNORE_CASE).containsMatchIn(ann)
-                ) ann else " "
-            }
+        return value
+            .substringBefore(" | ")
+            .replace(
+                Regex(
+                    """[([]\s*(?:(?:feat\.?|ft\.?|featuring|with)\s+[^)\]]+|from\s+["“][^)\]]+["”]\s*|official\s+(?:audio|video|music\s+video|lyric\s+video|visualizer)|lyrics?|lyric\s+video|audio|visualizer|hd|hq|explicit|clean|album\s+version|radio\s+edit|single\s+version|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?)\s*[)\]]""",
+                    RegexOption.IGNORE_CASE,
+                ),
+                " ",
+            )
+            .replace(
+                Regex(
+                    """\s+[-–—]\s+(?:(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|radio\s+edit|album\s+version|single\s+version|official\s+(?:audio|video))$""",
+                    RegexOption.IGNORE_CASE,
+                ),
+                "",
+            )
             .replace(Regex("""\s+"""), " ")
             .trim()
     }
@@ -681,33 +759,39 @@ class MornyeProvider @Inject constructor(
 
     private fun matchingTitle(value: String): String = matchingFold(stripAnnotations(value))
 
+    private fun cleanArtist(value: String): String =
+        value.replace(Regex("""\s*-\s*topic\s*$""", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("""\bvevo\b""", RegexOption.IGNORE_CASE), "")
+            .trim()
+
     private fun matchingArtistParts(value: String): List<String> =
-        value.split(Regex("""\s*(?:[,;&]|\s+(?:feat\.?|ft\.?|featuring|with|and)\s+)\s*""", RegexOption.IGNORE_CASE))
+        cleanArtist(value)
+            .split(Regex("""\s*(?:[,;&•·]|\s+(?:feat\.?|ft\.?|featuring|with|and|x)\s+)\s*""", RegexOption.IGNORE_CASE))
             .map(::matchingFold)
             .filter { it.isNotBlank() }
 
     private fun matchingArtists(expected: String, found: String): Boolean {
-        val a = matchingFold(expected)
-        val b = matchingFold(found)
+        val a = matchingFold(cleanArtist(expected))
+        val b = matchingFold(cleanArtist(found))
         if (a.isBlank() || b.isBlank()) return false
         if (a == b) return true
         val req = matchingArtistParts(expected)
         val act = matchingArtistParts(found)
-        return req.isNotEmpty() && req[0] in act
+        if (req.any { it in act }) return true
+        val primary = req.firstOrNull() ?: return false
+        return primary.length >= 3 && act.any { it.contains(primary) || primary.contains(it) }
     }
 
     private fun matchingQueries(title: String, artist: String): List<String> {
         val full = title.trim()
         if (full.isBlank()) return emptyList()
-        val main = artist.split(',').firstOrNull()?.trim().orEmpty()
+        val main = cleanArtist(artist.split(',').firstOrNull().orEmpty())
         val stripped = stripAnnotations(full)
         return buildList {
+            if (stripped != full && main.isNotBlank()) add("$stripped $main")
             if (main.isNotBlank()) add("$full $main")
+            if (stripped != full) add(stripped)
             add(full)
-            if (stripped != full) {
-                if (main.isNotBlank()) add("$stripped $main")
-                add(stripped)
-            }
         }.map { it.replace(Regex("""\s+"""), " ").trim() }.distinct()
     }
 
@@ -814,13 +898,14 @@ class MornyeProvider @Inject constructor(
             )
             val basePath = cfg.zarzBase.replace(Regex("""^https?://[^/]+"""), "").trimEnd('/')
             val cleanPath = path.substringBefore('?').substringBefore('#')
+            val rawQuery = path.substringAfter('?', "").substringBefore('#')
             val signedPath = "$basePath$cleanPath"
             val appVer = cfg.appVersionOf(kind)
             val signing = listOf(
                 cfg.scheme,
                 method.uppercase(Locale.ROOT),
                 signedPath,
-                "",
+                rawQuery,
                 hash,
                 ts,
                 nonce,
@@ -842,7 +927,7 @@ class MornyeProvider @Inject constructor(
                 put("${cfg.prefix}Signature", signature)
                 put("${cfg.prefix}App-Version", appVer)
                 put("${cfg.prefix}Platform", cfg.platform)
-                put("User-Agent", "SpotiFLAC-Mobile/$appVer")
+                put("User-Agent", cfg.userAgent)
                 if (body != null) put("Content-Type", "application/json")
             }
         }
