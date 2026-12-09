@@ -9,6 +9,7 @@ import com.lastwave.app.data.addon.AddonTrack
 import com.lastwave.app.data.addon.AddonStream
 import com.lastwave.app.data.addon.HybridMediaServer
 import com.lastwave.app.data.local.SettingsPreferences
+import com.lastwave.app.data.lossless.mornye.MornyeProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -100,6 +101,7 @@ class LosslessMusicApi @Inject constructor(
     private val nativeSecrets: NativeSecrets,
     private val settingsPreferences: SettingsPreferences,
     private val hybridServer: HybridMediaServer,
+    private val mornyeProvider: MornyeProvider,
 ) {
     private val client = okHttpClient.newBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -813,6 +815,22 @@ class LosslessMusicApi @Inject constructor(
         excludedUrls: Set<String>,
         isDownload: Boolean,
     ): LosslessAudioStream? {
+        if (preferredQuality != QUALITY_DOLBY_ATMOS) {
+            val mornyeHit = runCatching {
+                mornyeProvider.resolveStream(
+                    title = title,
+                    artist = artist,
+                    expectedDurationSeconds = expectedDurationSeconds,
+                    preferredQuality = preferredQuality,
+                    allowInteractiveAuth = true,
+                )
+            }.getOrNull()
+            if (mornyeHit != null && mornyeHit.url !in excludedUrls) {
+                consecutiveFailures = 0
+                failureCooldownUntilMs = 0L
+                return mornyeHit
+            }
+        }
         val allCreds = getAllEnabledCredentials()
         if (allCreds.isEmpty()) {
             return null
@@ -1020,7 +1038,9 @@ class LosslessMusicApi @Inject constructor(
         if (preferredQuality == QUALITY_YOUTUBE || title.isBlank() || artist.isBlank() || isCoolingDown) {
             return@withContext
         }
-        hybridServer.prewarm()
+        hybridServer.prewarm()runCatching {
+            mornyeProvider.warmSearch(title, artist, expectedDurationSeconds, preferredQuality)
+        }
         val plan = addonSearchPlan(title, artist, expectedAlbum, preferredQuality)
         val query = plan.queries.firstOrNull() ?: return@withContext
         val targetSeconds = expectedDurationSeconds?.takeIf { it in 1..86400 }
