@@ -1038,7 +1038,8 @@ class LosslessMusicApi @Inject constructor(
         if (preferredQuality == QUALITY_YOUTUBE || title.isBlank() || artist.isBlank() || isCoolingDown) {
             return@withContext
         }
-        hybridServer.prewarm()runCatching {
+        hybridServer.prewarm()
+        runCatching {
             mornyeProvider.warmSearch(title, artist, expectedDurationSeconds, preferredQuality)
         }
         val plan = addonSearchPlan(title, artist, expectedAlbum, preferredQuality)
