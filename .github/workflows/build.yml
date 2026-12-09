@@ -16,7 +16,7 @@ on:
       build_only:
         description: Build the APK without running regression tests
         type: boolean
-        default: false
+        default: true
 
 jobs:
   build:
