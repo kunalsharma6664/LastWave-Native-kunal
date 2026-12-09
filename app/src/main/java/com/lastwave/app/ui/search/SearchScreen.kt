@@ -113,6 +113,10 @@ import com.lastwave.app.ui.common.ArtworkImage
 import com.lastwave.app.ui.common.ArtworkViewModel
 import com.lastwave.app.ui.common.ExpressiveMotion
 import com.lastwave.app.ui.common.HeaderActionIcon
+import com.lastwave.app.ui.common.GroupGap
+import com.lastwave.app.ui.common.GroupPosition
+import com.lastwave.app.ui.common.groupPositionFor
+import com.lastwave.app.ui.common.groupShape
 import com.lastwave.app.ui.common.TrackContextMenuSheet
 import com.lastwave.app.ui.common.TrackMenuCapabilities
 import com.lastwave.app.ui.common.TrackMenuTarget
@@ -155,6 +159,8 @@ fun SearchScreen(
     onOpenPlaylist: (playlistId: String) -> Unit = {},
     viewModel: SearchViewModel = hiltViewModel(),
 ) {
+    val textContext = LocalContext.current
+
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val artworkViewModel: ArtworkViewModel = hiltViewModel()
     val musicPlayer = com.lastwave.app.ui.player.LocalMusicPlayer.current
@@ -217,7 +223,7 @@ fun SearchScreen(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    HeaderActionIcon(Icons.AutoMirrored.Rounded.ArrowBack, "Back", onBack)
+                    HeaderActionIcon(Icons.AutoMirrored.Rounded.ArrowBack, textContext.getString(R.string.storage_back), onBack)
                     Spacer(Modifier.width(10.dp))
 
                     val pillBg = MaterialTheme.colorScheme.surfaceContainerHighest
@@ -421,7 +427,7 @@ fun SearchScreen(
                                 )
                                 Spacer(Modifier.width(16.dp))
                                 Text(
-                                    text = "Search for \"${state.query.trim()}\"",
+                                    text = textContext.getString(R.string.search_search_for_value, (state.query.trim()).toString()),
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.primary,
                                     fontWeight = FontWeight.SemiBold,
@@ -624,13 +630,14 @@ fun SearchScreen(
                                         displayResults,
                                         key = { index, item -> "${item.entityId ?: item.url.ifBlank { "${item.name}_${item.artist.orEmpty()}" }}_$index" },
                                         contentType = { _, _ -> "search_result" },
-                                    ) { _, item ->
+                                    ) { index, item ->
                                         val isItemPlaying = (state.tab == SearchTab.TRACKS || state.tab == SearchTab.LOCAL || state.tab == SearchTab.PODCASTS) && playbackState.isPlaying &&
                                             playbackState.current?.title.equals(item.name, ignoreCase = true) &&
                                             (item.artist.isNullOrBlank() || playbackState.current?.artist.equals(item.artist, ignoreCase = true))
 
                                         SearchResultRow(
                                             item = item,
+                                            position = groupPositionFor(index, displayResults.size),
                                             tab = state.tab,
                                             isPlaying = isItemPlaying,
                                             onClick = {
@@ -711,7 +718,9 @@ private fun TopResultCard(
     onPlay: () -> Unit,
     onLongClick: (() -> Unit)? = null,
 ) {
-    val shape = RoundedCornerShape(20.dp)
+    val textContext = LocalContext.current
+
+    val shape = groupShape(GroupPosition.SINGLE)
     val containerColor = if (isPlaying) {
         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
     } else {
@@ -727,7 +736,7 @@ private fun TopResultCard(
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .padding(horizontal = 16.dp, vertical = 4.dp)
             .combinedClickable(
                 onClick = onPlay,
                 onLongClick = onLongClick?.let { action ->
@@ -787,13 +796,13 @@ private fun TopResultCard(
                 ) {
                     Text(
                         when (tab) {
-                            SearchTab.TRACKS -> "TOP SONG"
-                            SearchTab.LOCAL -> "LOCAL MATCH"
-                            SearchTab.PODCASTS -> "TOP PODCAST"
-                            SearchTab.ARTISTS -> "TOP ARTIST"
-                            SearchTab.ALBUMS -> "TOP ALBUM"
-                            SearchTab.PLAYLISTS -> "TOP PLAYLIST"
-                            SearchTab.USERS -> "USER"
+                            SearchTab.TRACKS -> textContext.getString(R.string.search_top_song)
+                            SearchTab.LOCAL -> textContext.getString(R.string.search_local_match)
+                            SearchTab.PODCASTS -> textContext.getString(R.string.search_top_podcast)
+                            SearchTab.ARTISTS -> textContext.getString(R.string.search_top_artist)
+                            SearchTab.ALBUMS -> textContext.getString(R.string.search_top_album)
+                            SearchTab.PLAYLISTS -> textContext.getString(R.string.search_top_playlist)
+                            SearchTab.USERS -> textContext.getString(R.string.search_user)
                         },
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.ExtraBold,
@@ -839,7 +848,7 @@ private fun TopResultCard(
             ) {
                 Icon(
                     if (tab == SearchTab.PLAYLISTS) Icons.AutoMirrored.Rounded.ArrowForward else Icons.Rounded.PlayArrow,
-                    contentDescription = if (tab == SearchTab.PLAYLISTS) "Open playlist" else "Play top result",
+                    contentDescription = if (tab == SearchTab.PLAYLISTS) textContext.getString(R.string.search_open_playlist_cd) else textContext.getString(R.string.search_play_top_cd),
                     tint = MaterialTheme.colorScheme.onPrimary,
                     modifier = Modifier.size(26.dp),
                 )
@@ -1013,6 +1022,7 @@ private fun RecentSearchRow(
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 private fun SearchResultRow(
     item: SearchResultItem,
+    position: GroupPosition,
     tab: SearchTab,
     isPlaying: Boolean = false,
     onClick: () -> Unit,
@@ -1034,12 +1044,19 @@ private fun SearchResultRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = if (position == GroupPosition.TOP || position == GroupPosition.MIDDLE) GroupGap else 0.dp)
+            .clip(groupShape(position))
+            .background(
+                if (isPlaying) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surfaceContainer,
+            )
             .combinedClickable(
                 enabled = tab != SearchTab.USERS,
                 onClick = onClick,
                 onLongClick = if (tab == SearchTab.TRACKS || tab == SearchTab.LOCAL) onLongClick else onMenu,
             )
-            .padding(horizontal = 12.dp, vertical = 4.dp),
+            .padding(horizontal = 12.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val fallback = when (tab) {

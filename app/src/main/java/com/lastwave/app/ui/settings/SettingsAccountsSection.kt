@@ -145,7 +145,6 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.PlayCircle
-import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.SwitchAccount
 import androidx.compose.material.icons.rounded.History
@@ -272,6 +271,8 @@ internal fun YouTubeAccountRow(
     position: GroupPosition,
     isHighlighted: Boolean = false,
 ) {
+    val textContext = LocalContext.current
+
     val shape = groupShape(position)
     Card(
         shape = shape,
@@ -288,21 +289,20 @@ internal fun YouTubeAccountRow(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = Icons.Rounded.SmartDisplay,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(24.dp),
+            IconBadge(
+                icon = SettingsServiceGlyphs.YouTube,
+                container = MaterialTheme.colorScheme.primaryContainer,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
             )
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    "YouTube Music Account",
+                    textContext.getString(R.string.set_youtube_music_account),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    accountName.ifBlank { "Connected" },
+                    accountName.ifBlank { textContext.getString(R.string.set_connected) },
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
@@ -337,6 +337,8 @@ internal fun SpotifyAccountRow(
     position: GroupPosition,
     isHighlighted: Boolean = false,
 ) {
+    val textContext = LocalContext.current
+
     val shape = groupShape(position)
     Card(
         onClick = onClick,
@@ -354,28 +356,27 @@ internal fun SpotifyAccountRow(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(
-                imageVector = QualityGlyphs.Spotify,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(24.dp),
+            IconBadge(
+                icon = QualityGlyphs.Spotify,
+                container = MaterialTheme.colorScheme.primaryContainer,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
             )
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    "Spotify Account",
+                    textContext.getString(R.string.set_spotify_account),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(
-                    "Connected (sp_dc)",
+                    textContext.getString(R.string.set_connected_sp_dc),
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
                 Text(
-                    "Tap to manage session",
+                    textContext.getString(R.string.set_tap_to_manage_session),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -429,6 +430,8 @@ internal fun LastFmIntegrationCard(
     onOpenCreateKeyPage: () -> Unit,
     isHighlighted: Boolean = false,
 ) {
+    val textContext = LocalContext.current
+
     var showDisconnectConfirm by remember { mutableStateOf(false) }
     // No shared key exists, so the form starts open until a key is saved.
     var showKeyForm by remember(hasApiKey) { mutableStateOf(!hasApiKey) }
@@ -484,7 +487,7 @@ internal fun LastFmIntegrationCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        if (isConnected && username.isNotBlank()) username else "Not connected",
+                        if (isConnected && username.isNotBlank()) username else textContext.getString(R.string.set_scrobbler_not_connected),
                         style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -492,7 +495,7 @@ internal fun LastFmIntegrationCard(
                     )
                     if (!isConnected) {
                         Text(
-                            "Optional • Stats use local listening when disconnected",
+                            textContext.getString(R.string.set_local_stats_sub),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -515,7 +518,7 @@ internal fun LastFmIntegrationCard(
                 when {
                     awaitingApproval || connecting -> {
                         com.lastwave.app.ui.common.ExpressiveLoadingIndicator(
-                            message = if (connecting) "Connecting to Last.fm…" else "Waiting for approval in the browser…",
+                            message = if (connecting) textContext.getString(R.string.set_connecting_to_last_fm) else textContext.getString(R.string.auth_browser_wait),
                         )
                         Spacer(Modifier.height(4.dp))
                         TextButton(onClick = onCancel) { Text(stringResource(R.string.common_cancel)) }
@@ -528,8 +531,8 @@ internal fun LastFmIntegrationCard(
                             modifier = Modifier.fillMaxWidth(),
                         ) { Text(stringResource(R.string.set_lfm_connect)) }
                         Text(
-                            if (hasApiKey) "Approve in your browser. You can disconnect anytime — Stats keep working locally."
-                            else "Add your API key below first, then connect.",
+                            if (hasApiKey) textContext.getString(R.string.set_scrobbler_browser_approval_sub)
+                            else textContext.getString(R.string.auth_api_key_hint),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -560,7 +563,7 @@ internal fun LastFmIntegrationCard(
                         )
                     }
                     TextButton(onClick = { showKeyForm = !showKeyForm }) {
-                        Text(if (showKeyForm) "Hide" else if (hasApiKey) "Change" else "Add key")
+                        Text(if (showKeyForm) textContext.getString(R.string.set_hide) else if (hasApiKey) textContext.getString(R.string.set_change) else textContext.getString(R.string.set_add_key))
                     }
                 }
                 if (showKeyForm) {

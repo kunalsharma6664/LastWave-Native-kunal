@@ -1,5 +1,8 @@
 package com.lastwave.app.ui.stats
 
+import com.lastwave.app.R
+import androidx.compose.ui.res.stringResource
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BarChart
@@ -29,11 +33,14 @@ import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.TrendingUp
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.FilledTonalToggleButton
+import androidx.compose.material3.FilledTonalToggleButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -59,9 +66,6 @@ import com.lastwave.app.ui.common.safeDrawingBottomPadding
 import com.lastwave.app.ui.common.safeHorizontalContentPadding
 import com.lastwave.app.ui.home.HomeStatsOption
 import com.lastwave.app.ui.home.HomeStatsSource
-import com.lastwave.app.ui.theme.LocalIsDarkTheme
-import com.lastwave.app.ui.theme.LocalLiquidGlass
-import com.lastwave.app.ui.theme.isLiquidGlassBackdropSupported
 
 @Composable
 fun ListeningStatsScreen(
@@ -69,13 +73,6 @@ fun ListeningStatsScreen(
     viewModel: ListeningStatsViewModel = hiltViewModel(),
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
-    val useGlassPill = LocalLiquidGlass.current && isLiquidGlassBackdropSupported()
-    val isDark = LocalIsDarkTheme.current
-    val pillColor = if (useGlassPill) {
-        Color.White.copy(alpha = if (isDark) 0.12f else 0.20f)
-    } else {
-        MaterialTheme.colorScheme.secondaryContainer
-    }
 
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -87,76 +84,101 @@ fun ListeningStatsScreen(
                 .adaptiveContentWidth(maxWidth = 860.dp),
             header = { headerModifier, headerBackdrop ->
                 ExpressiveHeader(
-                    title = "Listening stats",
-                    subtitle = state.selectedSource.label,
+                    title = stringResource(R.string.nav_stats),
                     onBack = onBack,
                     backdrop = headerBackdrop,
                     modifier = headerModifier,
-                    actions = {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            ListeningSourceMenu(
-                                options = state.sources,
-                                selected = state.selectedSource,
-                                containerColor = pillColor,
-                                onSelect = viewModel::selectSource,
-                            )
-                            FilledTonalIconButton(
-                                onClick = viewModel::refresh,
-                                enabled = !state.isRefreshing,
-                                colors = IconButtonDefaults.filledTonalIconButtonColors(containerColor = pillColor),
-                            ) {
-                                if (state.isRefreshing) {
-                                    ExpressiveInlineLoadingIndicator(size = 20.dp)
-                                } else {
-                                    Icon(Icons.Rounded.Refresh, "Refresh statistics")
-                                }
-                            }
-                        }
-                    },
                 )
             },
         ) { headerInset ->
-            if (state.isLoading) {
-                Box(
-                    Modifier.fillMaxSize().safeHorizontalContentPadding().padding(top = headerInset),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    ExpressiveLoadingIndicator(message = "Reading your listening history")
-                }
-                return@GlassHeaderLayout
-            }
-            val error = state.error
-            if (error != null) {
-                Column(
-                    Modifier.fillMaxSize().safeHorizontalContentPadding().padding(top = headerInset, start = 24.dp, end = 24.dp),
-                    verticalArrangement = Arrangement.Center,
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Text(error, style = MaterialTheme.typography.bodyLarge)
-                    Spacer(Modifier.height(16.dp))
-                    Button(onClick = viewModel::refresh) { Text("Try again") }
-                }
-                return@GlassHeaderLayout
-            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize().safeHorizontalContentPadding(),
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
-                    top = 8.dp + headerInset,
+                    top = headerInset + 8.dp,
                     bottom = 24.dp + LocalMiniPlayerScrollClearance.current + safeDrawingBottomPadding(),
                 ),
                 verticalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 item {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(StatsTimeRange.entries) { range ->
-                            StatsFilterChip(range.label, state.selectedRange == range, onClick = { viewModel.setTimeRange(range) })
+                    val colors = FilledTonalToggleButtonDefaults.filledTonalToggleButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        checkedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        checkedContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                        ) {
+                            ListeningSourceMenu(
+                                options = state.sources,
+                                selected = state.selectedSource,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                onSelect = viewModel::selectSource,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            StatsTimeRange.entries.forEachIndexed { index, range ->
+                                FilledTonalToggleButton(
+                                    checked = state.selectedRange == range,
+                                    onCheckedChange = { viewModel.setTimeRange(range) },
+                                    shapes = when (index) {
+                                        0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                        StatsTimeRange.entries.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                        else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                                    },
+                                    colors = colors,
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Text(range.label, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                                }
+                            }
+                        }
+                        IconButton(
+                            onClick = viewModel::refresh,
+                            enabled = !state.isRefreshing && !state.isLoading,
+                        ) {
+                            if (state.isRefreshing) {
+                                ExpressiveInlineLoadingIndicator(size = 20.dp)
+                            } else {
+                                Icon(Icons.Rounded.Refresh, "Refresh statistics")
+                            }
                         }
                     }
+                }
+                if (state.isLoading) {
+                    item {
+                        Box(
+                            Modifier.fillMaxWidth().fillParentMaxHeight(0.6f),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ExpressiveLoadingIndicator(message = "Reading your listening history")
+                        }
+                    }
+                    return@LazyColumn
+                }
+                val error = state.error
+                if (error != null) {
+                    item {
+                        Column(
+                            Modifier.fillMaxWidth().fillParentMaxHeight(0.6f).padding(horizontal = 8.dp),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(error, style = MaterialTheme.typography.bodyLarge)
+                            Spacer(Modifier.height(16.dp))
+                            Button(onClick = viewModel::refresh) { Text("Try again") }
+                        }
+                    }
+                    return@LazyColumn
                 }
                 item {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -383,8 +405,8 @@ private fun ListeningSourceMenu(
             shape = RoundedCornerShape(24.dp),
             color = containerColor,
         ) {
-            Row(Modifier.heightIn(min = 40.dp).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                Text(selected.label.substringBefore(" ("), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+            Row(Modifier.heightIn(min = 48.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(selected.label.substringBefore(" ("), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Spacer(Modifier.width(4.dp))
                 Icon(Icons.Rounded.ExpandMore, "Choose statistics provider", modifier = Modifier.size(18.dp))
             }
