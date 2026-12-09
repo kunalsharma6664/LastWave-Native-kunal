@@ -27,11 +27,11 @@ data class MornyeConfig(
     val callback: String = "spotiflac://session-grant",
     val tidalToken: String = "49YxDN9a2aFV6RTG",
     val tidalApi: String = "https://tidal.com/v1",
-    val qobuzId: String = "712109809",
+    val qobuzId: String = "735532640",
     val qobuzMetadataId: String = "798273057",
     val qobuzSecret: String = "589be88e4538daea11f509d29e4a23b1",
     val qobuzApi: String = "https://www.qobuz.com/api.json/0.2",
-    val userAgent: String = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    val userAgent: String = DEFAULT_USER_AGENT,
     val enabled: Boolean = true,
     val providerOrder: List<String> = listOf("qobuz", "tidal"),
 ) {
@@ -65,6 +65,8 @@ data class MornyeConfig(
         .toString()
 
     companion object {
+        const val DEFAULT_USER_AGENT = "Mornye/5.5.1"
+
         fun fromJson(raw: String?): MornyeConfig {
             if (raw.isNullOrBlank()) return MornyeConfig()
             val d = MornyeConfig()
@@ -76,6 +78,11 @@ data class MornyeConfig(
                         orderArr.optString(i).trim().lowercase().takeIf { it.isNotBlank() }
                     }.ifEmpty { d.providerOrder }
                 } else d.providerOrder
+
+                // Migrate cached Mozilla/SpotiFLAC user agents from earlier builds to Mornye/{ver}
+                val savedUa = o.optString("userAgent", d.userAgent).trim()
+                val validUa = if (savedUa.startsWith("Mornye/")) savedUa else d.userAgent
+
                 MornyeConfig(
                     zarzBase = o.optString("zarzBase", d.zarzBase).ifBlank { d.zarzBase },
                     healthUrl = o.optString("healthUrl", d.healthUrl).ifBlank { d.healthUrl },
@@ -94,7 +101,7 @@ data class MornyeConfig(
                     qobuzMetadataId = o.optString("qobuzMetadataId", d.qobuzMetadataId).ifBlank { d.qobuzMetadataId },
                     qobuzSecret = o.optString("qobuzSecret", d.qobuzSecret).ifBlank { d.qobuzSecret },
                     qobuzApi = o.optString("qobuzApi", d.qobuzApi).ifBlank { d.qobuzApi },
-                    userAgent = o.optString("userAgent", d.userAgent).ifBlank { d.userAgent },
+                    userAgent = validUa,
                     enabled = o.optBoolean("enabled", d.enabled),
                     providerOrder = order,
                 )
@@ -131,14 +138,21 @@ class MornyeConfigSync @Inject constructor(
         var updated = cached
         var syncedAny = false
 
-        // 1. Pull latest CFG versions/tokens directly from Codeberg main.js
+        // 1. Pull latest extension versions & endpoints from Codeberg main.js
         fetchText(CODEBERG_MAIN_JS)?.let { js ->
             updated = parseCodebergMainJs(js, updated)
             syncedAny = true
             Log.i(TAG, "Synced Mornye config from Codeberg: tidal=${updated.tidalApp}, qobuz=${updated.qobuzApp}")
         }
 
-        // 2. Apply optional personal override file from your fork (no APK rebuild needed)
+        // 2. Auto-sync latest Mornye/{version} User-Agent from official GitHub releases
+        fetchLatestMornyeUserAgent()?.let { ua ->
+            updated = updated.copy(userAgent = ua)
+            syncedAny = true
+            Log.i(TAG, "Synced Mornye User-Agent: $ua")
+        }
+
+        // 3. Apply optional personal override file from your fork (no APK rebuild needed)
         fetchText(PERSONAL_OVERRIDE_JSON)?.let { json ->
             updated = applyOverrideJson(json, updated)
             syncedAny = true
@@ -152,11 +166,25 @@ class MornyeConfigSync @Inject constructor(
                 .putLong(KEY_LAST_SYNC_MS, now)
                 .apply()
         } else {
-            // Back off 10 min on offline/network error instead of hammering every song
             prefs.edit().putLong(KEY_LAST_SYNC_MS, now - SYNC_TTL_MS + 600_000L).apply()
         }
         updated
     }
+
+    private fun fetchLatestMornyeUserAgent(): String? = runCatching {
+        val req = Request.Builder()
+            .url(MORNYE_LATEST_RELEASE_API)
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", MornyeConfig.DEFAULT_USER_AGENT)
+            .get()
+            .build()
+        syncClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@use null
+            val tag = JSONObject(resp.body?.string().orEmpty()).optString("tag_name", "").trim()
+            val clean = tag.removePrefix("v").removePrefix("V").trim()
+            if (clean.matches(Regex("""\d+\.\d+(\.\d+)?"""))) "Mornye/$clean" else null
+        }
+    }.getOrNull()
 
     private fun fetchText(url: String): String? = runCatching {
         val req = Request.Builder().url(url).get().build()
@@ -188,7 +216,6 @@ class MornyeConfigSync @Inject constructor(
             windowSeconds = jsLong("windowSeconds") ?: base.windowSeconds,
             tidalToken = jsStr("tidalToken") ?: base.tidalToken,
             tidalApi = jsStr("tidalApi")?.trimEnd('/') ?: base.tidalApi,
-            qobuzId = jsStr("qobuzId") ?: base.qobuzId,
             qobuzMetadataId = jsStr("qobuzMetadataId") ?: base.qobuzMetadataId,
             qobuzSecret = jsStr("qobuzSecret") ?: base.qobuzSecret,
             qobuzApi = jsStr("qobuzApi")?.trimEnd('/') ?: base.qobuzApi,
@@ -208,7 +235,7 @@ class MornyeConfigSync @Inject constructor(
             zarzBase = o.optString("zarzBase", base.zarzBase).ifBlank { base.zarzBase }.trimEnd('/'),
             tidalApp = o.optString("tidalApp", base.tidalApp).ifBlank { base.tidalApp },
             qobuzApp = o.optString("qobuzApp", base.qobuzApp).ifBlank { base.qobuzApp },
-            tidalToken = o.optString("tidalToken", base.tidalToken).ifBlank { base.tidalToken },
+            userAgent = o.optString("userAgent", base.userAgent).ifBlank { base.userAgent },
             providerOrder = order,
         )
     }.getOrDefault(base)
@@ -223,6 +250,8 @@ class MornyeConfigSync @Inject constructor(
 
         const val CODEBERG_MAIN_JS =
             "https://codeberg.org/kotazi-dev/mornye-download-integration/raw/branch/main/main.js"
+        const val MORNYE_LATEST_RELEASE_API =
+            "https://api.github.com/repos/mornyeapp/Mornye/releases/latest"
         const val PERSONAL_OVERRIDE_JSON =
             "https://raw.githubusercontent.com/kunalsharma6664/LastWave-Native-kunal/main/mornye-config.json"
 
