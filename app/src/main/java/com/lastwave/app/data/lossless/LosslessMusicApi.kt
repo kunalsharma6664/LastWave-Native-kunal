@@ -101,8 +101,13 @@ class LosslessMusicApi @Inject constructor(
     private val nativeSecrets: NativeSecrets,
     private val settingsPreferences: SettingsPreferences,
     private val hybridServer: HybridMediaServer,
-    private val mornyeProvider: MornyeProvider,
+    
 ) {
+    @Inject
+    lateinit var mornyeProvider: MornyeProvider
+
+    private fun mornyeOrNull(): MornyeProvider? =
+        if (::mornyeProvider.isInitialized) mornyeProvider else null
     private val client = okHttpClient.newBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
@@ -817,7 +822,7 @@ class LosslessMusicApi @Inject constructor(
     ): LosslessAudioStream? {
         if (preferredQuality != QUALITY_DOLBY_ATMOS) {
             val mornyeHit = runCatching {
-                mornyeProvider.resolveStream(
+                mornyeOrNull()?.resolveStream(
                     title = title,
                     artist = artist,
                     expectedDurationSeconds = expectedDurationSeconds,
@@ -1040,7 +1045,7 @@ class LosslessMusicApi @Inject constructor(
         }
         hybridServer.prewarm()
         runCatching {
-            mornyeProvider.warmSearch(title, artist, expectedDurationSeconds, preferredQuality)
+            mornyeOrNull()?.warmSearch(title, artist, expectedDurationSeconds, preferredQuality)
         }
         val plan = addonSearchPlan(title, artist, expectedAlbum, preferredQuality)
         val query = plan.queries.firstOrNull() ?: return@withContext
