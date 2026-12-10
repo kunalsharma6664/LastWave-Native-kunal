@@ -95,19 +95,46 @@ private data class TidalCandidateItem(
 }
 
 @Singleton
-class LosslessMusicApi @Inject constructor(
+class LosslessMusicApi internal constructor(
     okHttpClient: OkHttpClient,
     private val moduleManager: ModuleManager,
     private val nativeSecrets: NativeSecrets,
     private val settingsPreferences: SettingsPreferences,
     private val hybridServer: HybridMediaServer,
-    
+    private val mornyeProvider: MornyeProvider?,
 ) {
     @Inject
-    lateinit var mornyeProvider: MornyeProvider
+    constructor(
+        okHttpClient: OkHttpClient,
+        moduleManager: ModuleManager,
+        nativeSecrets: NativeSecrets,
+        settingsPreferences: SettingsPreferences,
+        hybridServer: HybridMediaServer,
+        mornyeProvider: MornyeProvider,
+    ) : this(
+        okHttpClient = okHttpClient,
+        moduleManager = moduleManager,
+        nativeSecrets = nativeSecrets,
+        settingsPreferences = settingsPreferences,
+        hybridServer = hybridServer,
+        mornyeProvider = mornyeProvider as MornyeProvider?,
+    )
 
-    private fun mornyeOrNull(): MornyeProvider? =
-        if (::mornyeProvider.isInitialized) mornyeProvider else null
+    internal constructor(
+        okHttpClient: OkHttpClient,
+        moduleManager: ModuleManager,
+        nativeSecrets: NativeSecrets,
+        settingsPreferences: SettingsPreferences,
+        hybridServer: HybridMediaServer,
+    ) : this(
+        okHttpClient = okHttpClient,
+        moduleManager = moduleManager,
+        nativeSecrets = nativeSecrets,
+        settingsPreferences = settingsPreferences,
+        hybridServer = hybridServer,
+        mornyeProvider = null,
+    )
+
     private val client = okHttpClient.newBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
@@ -130,8 +157,7 @@ class LosslessMusicApi @Inject constructor(
     @Volatile
     private var failureCooldownUntilMs = 0L
 
-    /** True while the backend is backing off after recent failures. */
-    val isCoolingDown: Boolean
+    private val isAddonCoolingDown: Boolean
         get() {
             val cooling = System.currentTimeMillis() < failureCooldownUntilMs
             if (!cooling && consecutiveFailures > 0) {
@@ -139,6 +165,12 @@ class LosslessMusicApi @Inject constructor(
             }
             return cooling
         }
+
+    fun hasActiveMornyeSources(): Boolean = mornyeProvider?.hasAnyActiveProvider() == true
+
+    /** True while every available lossless backend is cooling down after recent failures. */
+    val isCoolingDown: Boolean
+        get() = !hasActiveMornyeSources() && isAddonCoolingDown
 
     companion object {
         // Quality presets
@@ -748,6 +780,95 @@ class LosslessMusicApi @Inject constructor(
             "backing", "music-box", "8d", "solo-instrument", "orchestral",
         )
         private val ALBUM_IDENTITY_VARIANTS = SEVERE_IDENTITY_VARIANTS - setOf("cover")
+
+        internal fun cleanForSearch(raw: String): String {
+            return raw
+                .replace(TOPIC_CHANNEL_SUFFIX, "")
+                .replace(PIPE_NOISE, "")
+                .replace(SOUNDTRACK_SUFFIX, "")
+                .replace(FEATURING_CLAUSE, " ")
+                .replace(ATMOS_VERSION_MARKER, " ")
+                .replace(BRACKETED_DISPLAY_NOISE, " ")
+                .replace(TRAILING_DISPLAY_NOISE, " ")
+                .replace(Regex("""\s+"""), " ")
+                .trim()
+        }
+
+        private fun cleanArtistIdentity(raw: String): String {
+            val normalized = normalizeText(raw)
+            // Collapse single-letter initials: "a r rahman" -> "ar rahman", "a p dhillon" -> "ap dhillon"
+            val collapsed = normalized.replace(Regex("""\b([a-z])\s+(?=[a-z]\b)"""), "$1")
+            return collapsed
+                .split(' ')
+                .filter { it !in ARTIST_NOISE_WORDS }
+                .joinToString(" ")
+                .trim()
+        }
+
+        internal fun artistNames(value: String): Set<List<String>> {
+            val lowered = value.lowercase(Locale.ROOT).replace("$", "s")
+            val collapsed = lowered
+                .replace(Regex("""\b([a-z])\s*\.\s*(?=[a-z]\b)"""), "$1")
+                .replace(Regex("""\b([a-z])\s+(?=[a-z]\b)"""), "$1")
+            return collapsed
+                .split(ARTIST_SEPARATORS)
+                .map { name ->
+                    name.split(Regex("""[\s.·/]+"""))
+                        .map { it.replace(NON_ALPHANUMERIC, "") }
+                        .filter { it.length > 1 && it !in ARTIST_NOISE_WORDS }
+                }
+                .filter { it.isNotEmpty() }
+                .toSet()
+        }
+
+        private fun runOfWords(outer: List<String>, inner: List<String>): Boolean {
+            if (inner.isEmpty() || inner.size > outer.size) return false
+            if (inner.size == 1 && outer.size > 1) {
+                return false
+            }
+            return (0..outer.size - inner.size).any { at ->
+                outer.subList(at, at + inner.size) == inner
+            }
+        }
+
+        internal fun isVerifiedArtistMatch(
+            targetArtist: String,
+            performer: String,
+            albumArtist: String,
+            performersText: String?,
+        ): Boolean {
+            val target = cleanArtistIdentity(targetArtist)
+            if (target.isBlank()) return false
+            val primaryIdentities = listOf(performer, albumArtist)
+                .map(::cleanArtistIdentity)
+                .filter(String::isNotBlank)
+            if (primaryIdentities.any { it == target }) return true
+
+            val targetArtists = artistNames(targetArtist)
+            val candidateArtists = (listOf(performer, albumArtist) + listOfNotNull(performersText))
+                .filter(String::isNotBlank)
+                .flatMap { artistNames(it) }
+                .toSet()
+
+            if (targetArtists.isEmpty() || candidateArtists.isEmpty()) return false
+
+            for (ta in targetArtists) {
+                for (ca in candidateArtists) {
+                    if (ta == ca) return true
+                    if (runOfWords(ta, ca) || runOfWords(ca, ta)) return true
+                }
+            }
+
+            val performingCredits = performersText.orEmpty()
+                .split(Regex("""\s+-\s+"""))
+                .map(::cleanArtistIdentity)
+                .filter { credit -> PERFORMING_ROLE_WORDS.any { role -> role in credit.split(' ') } }
+            val performingTokens = (primaryIdentities + performingCredits)
+                .flatMap { it.split(' ') }
+                .toSet()
+            val targetTokens = target.split(' ').filter { it.length > 1 }.toSet()
+            return targetTokens.isNotEmpty() && targetTokens.all(performingTokens::contains)
+        }
     }
 
     fun invalidateCredentialsCache() {
@@ -821,49 +942,51 @@ class LosslessMusicApi @Inject constructor(
         isDownload: Boolean,
     ): LosslessAudioStream? {
         if (preferredQuality != QUALITY_DOLBY_ATMOS) {
-            val mornyeHit = runCatching {
-                mornyeOrNull()?.resolveStream(
+            val mornyeHit = try {
+                mornyeProvider?.resolveStream(
                     title = title,
                     artist = artist,
                     expectedDurationSeconds = expectedDurationSeconds,
                     preferredQuality = preferredQuality,
                     allowInteractiveAuth = true,
                 )
-            }.getOrNull()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                null
+            }
             if (mornyeHit != null && mornyeHit.url !in excludedUrls) {
                 consecutiveFailures = 0
                 failureCooldownUntilMs = 0L
                 return mornyeHit
             }
         }
-        val allCreds = getAllEnabledCredentials()
-        if (allCreds.isEmpty()) {
-            return null
-        }
+        val allCreds = if (isAddonCoolingDown) emptyList() else getAllEnabledCredentials()
+        if (allCreds.isNotEmpty()) {
+            // A lone addon keeps the backend back-off; with several, one dead addon must not cool down the others.
+            suspend fun from(creds: BackendCredentials) = resolveFromAddon(
+                title = title,
+                artist = artist,
+                expectedDurationSeconds = expectedDurationSeconds,
+                expectedAlbum = expectedAlbum,
+                preferredQuality = preferredQuality,
+                addonBaseUrl = creds.baseUrl,
+                excludedUrls = excludedUrls,
+                isDownload = isDownload,
+                noteFailures = allCreds.size == 1,
+            )
 
-        // A lone addon keeps the backend back-off; with several, one dead addon must not cool down the others.
-        suspend fun from(creds: BackendCredentials) = resolveFromAddon(
-            title = title,
-            artist = artist,
-            expectedDurationSeconds = expectedDurationSeconds,
-            expectedAlbum = expectedAlbum,
-            preferredQuality = preferredQuality,
-            addonBaseUrl = creds.baseUrl,
-            excludedUrls = excludedUrls,
-            isDownload = isDownload,
-            noteFailures = allCreds.size == 1,
-        )
-
-        Log.i(TAG, "resolveStream starting for '$title' by '$artist' via ${allCreds.size} addon(s) (preferredQuality=$preferredQuality, isDownload=$isDownload)")
-        val winner = if (allCreds.size > 1 && settingsPreferences.addonRace.value) {
-            raceAddons(allCreds) { from(it) }
-        } else {
-            addonsInOrder(allCreds) { from(it) }
-        }
-        if (winner != null) {
-            consecutiveFailures = 0
-            failureCooldownUntilMs = 0L
-            return winner
+            Log.i(TAG, "resolveStream starting for '$title' by '$artist' via ${allCreds.size} addon(s) (preferredQuality=$preferredQuality, isDownload=$isDownload)")
+            val winner = if (allCreds.size > 1 && settingsPreferences.addonRace.value) {
+                raceAddons(allCreds) { from(it) }
+            } else {
+                addonsInOrder(allCreds) { from(it) }
+            }
+            if (winner != null) {
+                consecutiveFailures = 0
+                failureCooldownUntilMs = 0L
+                return winner
+            }
         }
 
         // Atmos fallback: if Dolby Atmos was selected but not found across addons,
@@ -1044,9 +1167,13 @@ class LosslessMusicApi @Inject constructor(
             return@withContext
         }
         hybridServer.prewarm()
-        runCatching {
-            mornyeOrNull()?.warmSearch(title, artist, expectedDurationSeconds, preferredQuality)
+        try {
+            mornyeProvider?.warmSearch(title, artist, expectedDurationSeconds, preferredQuality)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
         }
+        if (isAddonCoolingDown) return@withContext
         val plan = addonSearchPlan(title, artist, expectedAlbum, preferredQuality)
         val query = plan.queries.firstOrNull() ?: return@withContext
         val targetSeconds = expectedDurationSeconds?.takeIf { it in 1..86400 }
@@ -1802,19 +1929,6 @@ class LosslessMusicApi @Inject constructor(
         return verified
     }
 
-    private fun cleanForSearch(raw: String): String {
-        return raw
-            .replace(TOPIC_CHANNEL_SUFFIX, "")
-            .replace(PIPE_NOISE, "")
-            .replace(SOUNDTRACK_SUFFIX, "")
-            .replace(FEATURING_CLAUSE, " ")
-            .replace(ATMOS_VERSION_MARKER, " ")
-            .replace(BRACKETED_DISPLAY_NOISE, " ")
-            .replace(TRAILING_DISPLAY_NOISE, " ")
-            .replace(Regex("""\s+"""), " ")
-            .trim()
-    }
-
     private fun normalizeTitle(raw: String, artist: String): String {
         var cleaned = cleanForSearch(raw)
         if (artist.isNotBlank()) {
@@ -1896,81 +2010,5 @@ class LosslessMusicApi @Inject constructor(
             .replace("rr", "r")
             .replace("cc", "c")
             .replace("yy", "y")
-    }
-
-    private fun cleanArtistIdentity(raw: String): String {
-        val normalized = normalizeText(raw)
-        // Collapse single-letter initials: "a r rahman" -> "ar rahman", "a p dhillon" -> "ap dhillon"
-        val collapsed = normalized.replace(Regex("""\b([a-z])\s+(?=[a-z]\b)"""), "$1")
-        return collapsed
-            .split(' ')
-            .filter { it !in ARTIST_NOISE_WORDS }
-            .joinToString(" ")
-            .trim()
-    }
-
-    internal fun artistNames(value: String): Set<List<String>> {
-        val lowered = value.lowercase(Locale.ROOT).replace("$", "s")
-        val collapsed = lowered
-            .replace(Regex("""\b([a-z])\s*\.\s*(?=[a-z]\b)"""), "$1")
-            .replace(Regex("""\b([a-z])\s+(?=[a-z]\b)"""), "$1")
-        return collapsed
-            .split(ARTIST_SEPARATORS)
-            .map { name ->
-                name.split(Regex("""[\s.·/]+"""))
-                    .map { it.replace(NON_ALPHANUMERIC, "") }
-                    .filter { it.length > 1 && it !in ARTIST_NOISE_WORDS }
-            }
-            .filter { it.isNotEmpty() }
-            .toSet()
-    }
-
-    private fun runOfWords(outer: List<String>, inner: List<String>): Boolean {
-        if (inner.isEmpty() || inner.size > outer.size) return false
-        if (inner.size == 1 && outer.size > 1) {
-            return false
-        }
-        return (0..outer.size - inner.size).any { at ->
-            outer.subList(at, at + inner.size) == inner
-        }
-    }
-
-    private fun isVerifiedArtistMatch(
-        targetArtist: String,
-        performer: String,
-        albumArtist: String,
-        performersText: String?,
-    ): Boolean {
-        val target = cleanArtistIdentity(targetArtist)
-        if (target.isBlank()) return false
-        val primaryIdentities = listOf(performer, albumArtist)
-            .map(::cleanArtistIdentity)
-            .filter(String::isNotBlank)
-        if (primaryIdentities.any { it == target }) return true
-
-        val targetArtists = artistNames(targetArtist)
-        val candidateArtists = (listOf(performer, albumArtist) + listOfNotNull(performersText))
-            .filter(String::isNotBlank)
-            .flatMap { artistNames(it) }
-            .toSet()
-
-        if (targetArtists.isEmpty() || candidateArtists.isEmpty()) return false
-
-        for (ta in targetArtists) {
-            for (ca in candidateArtists) {
-                if (ta == ca) return true
-                if (runOfWords(ta, ca) || runOfWords(ca, ta)) return true
-            }
-        }
-
-        val performingCredits = performersText.orEmpty()
-            .split(Regex("""\s+-\s+"""))
-            .map(::cleanArtistIdentity)
-            .filter { credit -> PERFORMING_ROLE_WORDS.any { role -> role in credit.split(' ') } }
-        val performingTokens = (primaryIdentities + performingCredits)
-            .flatMap { it.split(' ') }
-            .toSet()
-        val targetTokens = target.split(' ').filter { it.length > 1 }.toSet()
-        return targetTokens.isNotEmpty() && targetTokens.all(performingTokens::contains)
     }
 }
