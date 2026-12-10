@@ -654,6 +654,10 @@ class SettingsViewModel @Inject constructor(
     fun setLegacyTrackMenu(enabled: Boolean) = launchSettingsAction("update classic song menu") { settingsPreferences.setLegacyTrackMenu(enabled) }
     fun setMenuBlur(enabled: Boolean) = launchSettingsAction("update menu blur") { settingsPreferences.setMenuBlur(enabled) }
     fun setPreferLosslessStreaming(enabled: Boolean) = launchSettingsAction("update streaming preference") { settingsPreferences.setPreferLosslessStreaming(enabled) }
+    fun setDirectLosslessPlayback(enabled: Boolean) = launchSettingsAction("update direct lossless playback") { settingsPreferences.setDirectLosslessPlayback(enabled) }
+    fun setAutoUpgradeQualityMidStream(enabled: Boolean) = launchSettingsAction("update mid-stream auto-upgrade") { settingsPreferences.setAutoUpgradeQualityMidStream(enabled) }
+    fun setRezenOnanceEnabled(enabled: Boolean) = launchSettingsAction("update ReZenOnance source") { settingsPreferences.setRezenOnanceEnabled(enabled) }
+    fun setLosslessSourcePriority(priority: com.lastwave.app.data.local.LosslessSourcePriority) = launchSettingsAction("update lossless source priority") { settingsPreferences.setLosslessSourcePriority(priority) }
     fun setHiResStart(mode: com.lastwave.app.data.local.HiResStart) = launchSettingsAction("update hi-res start") { settingsPreferences.setHiResStart(mode) }
     fun setWifiStreamingQuality(quality: Int) = launchSettingsAction("update Wi-Fi streaming quality") { settingsPreferences.setWifiStreamingQuality(quality) }
     fun setCellularStreamingQuality(quality: Int) = launchSettingsAction("update cellular streaming quality") { settingsPreferences.setCellularStreamingQuality(quality) }

@@ -1066,6 +1066,30 @@ fun SettingsScreen(
                                 isHighlighted = (highlightedSettingId == "audio.auto_upgrade_hi_res"),
                             )
                         }
+                        add { position ->
+                            SettingsToggleCard(
+                                icon = Icons.Rounded.HighQuality,
+                                iconContainer = MaterialTheme.colorScheme.secondaryContainer,
+                                iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                title = "Play directly from lossless sources",
+                                subtitle = "Wait up to 15 s for active lossless sources before falling back to YouTube Opus",
+                                checked = misc.directLosslessPlayback,
+                                onCheckedChange = viewModel::setDirectLosslessPlayback,
+                                position = position,
+                            )
+                        }
+                        add { position ->
+                            SettingsToggleCard(
+                                icon = Icons.Rounded.HighQuality,
+                                iconContainer = MaterialTheme.colorScheme.secondaryContainer,
+                                iconTint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                title = "Auto-upgrade quality mid-stream",
+                                subtitle = "Seamlessly swap from YouTube or a lower tier to FLAC/Hi-Res at current position",
+                                checked = misc.autoUpgradeQualityMidStream,
+                                onCheckedChange = viewModel::setAutoUpgradeQualityMidStream,
+                                position = position,
+                            )
+                        }
                         val hfSettings by viewModel.autoMixSettings.collectAsStateWithLifecycle()
                         add { position ->
                             SettingsToggleCard(

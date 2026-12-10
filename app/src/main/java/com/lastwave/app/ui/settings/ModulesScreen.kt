@@ -86,6 +86,10 @@ fun ModulesScreen(
     val addonRace by viewModel.addonRace.collectAsStateWithLifecycle()
     val addonHealthMap by viewModel.addonHealthMap.collectAsStateWithLifecycle()
     val jioSaavnEnabled by viewModel.jioSaavnEnabled.collectAsStateWithLifecycle()
+    val rezenOnanceEnabled by viewModel.rezenOnanceEnabled.collectAsStateWithLifecycle()
+    val losslessSourcePriority by viewModel.losslessSourcePriority.collectAsStateWithLifecycle()
+    val directLosslessPlayback by viewModel.directLosslessPlayback.collectAsStateWithLifecycle()
+    val autoUpgradeQualityMidStream by viewModel.autoUpgradeQualityMidStream.collectAsStateWithLifecycle()
     val lifecycleOwner = LocalLifecycleOwner.current
 
     var showAddonDialog by remember { mutableStateOf(false) }
@@ -207,10 +211,132 @@ fun ModulesScreen(
                         )
                         Spacer(Modifier.height(4.dp))
                         Text(
-                            "Toggle & verify Qobuz, Tidal, Apple, Amazon, Deezer, Resonance",
+                            "Toggle, update & verify Qobuz, Tidal, Deezer & test Starboy trace",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+            }
+            // --- ReZenOnance Built-in Lossless Source ---
+            item {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "ReZenOnance Lossless Source",
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.titleMedium,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "Built-in no-login multi-source FLAC & Hi-Res failover",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Switch(
+                            checked = rezenOnanceEnabled,
+                            onCheckedChange = { viewModel.setRezenOnanceEnabled(it) },
+                        )
+                    }
+                }
+            }
+            // --- Lossless Source Priority & Direct Playback Controls ---
+            item {
+                Card(
+                    onClick = {
+                        val next = if (losslessSourcePriority == com.lastwave.app.data.local.LosslessSourcePriority.MORNYE_FIRST) {
+                            com.lastwave.app.data.local.LosslessSourcePriority.REZENONANCE_FIRST
+                        } else {
+                            com.lastwave.app.data.local.LosslessSourcePriority.MORNYE_FIRST
+                        }
+                        viewModel.setLosslessSourcePriority(next)
+                    },
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    ),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            "Built-in Lossless Priority: ${losslessSourcePriority.title}",
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "${losslessSourcePriority.subtitle} (tap to swap)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+            item {
+                Card(
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    ),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Play directly from lossless sources",
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                                Text(
+                                    "Start tracks directly from FLAC/Hi-Res instead of starting on YouTube Opus",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = directLosslessPlayback,
+                                onCheckedChange = { viewModel.setDirectLosslessPlayback(it) },
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    "Auto-upgrade quality mid-stream",
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                                Text(
+                                    "Seamlessly swap to FLAC/Hi-Res at current position if a lower tier started",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.width(12.dp))
+                            Switch(
+                                checked = autoUpgradeQualityMidStream,
+                                onCheckedChange = { viewModel.setAutoUpgradeQualityMidStream(it) },
+                            )
+                        }
                     }
                 }
             }

@@ -55,6 +55,10 @@ class ModulesViewModel @Inject constructor(
     val addonEnabled: StateFlow<Boolean> = settingsPreferences.addonEnabled
     val httpAddons: StateFlow<List<com.lastwave.app.data.local.HttpAddonConfig>> = settingsPreferences.httpAddons
     val jioSaavnEnabled: StateFlow<Boolean> = settingsPreferences.jioSaavnEnabled
+    val rezenOnanceEnabled: StateFlow<Boolean> = settingsPreferences.rezenOnanceEnabled
+    val losslessSourcePriority: StateFlow<com.lastwave.app.data.local.LosslessSourcePriority> = settingsPreferences.losslessSourcePriority
+    val directLosslessPlayback: StateFlow<Boolean> = settingsPreferences.directLosslessPlayback
+    val autoUpgradeQualityMidStream: StateFlow<Boolean> = settingsPreferences.autoUpgradeQualityMidStream
 
     private val _addonHealth = MutableStateFlow<com.lastwave.app.data.addon.AddonHealth?>(null)
     val addonHealth: StateFlow<com.lastwave.app.data.addon.AddonHealth?> = _addonHealth.asStateFlow()
@@ -71,6 +75,22 @@ class ModulesViewModel @Inject constructor(
 
     fun setJioSaavnEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsPreferences.setJioSaavnEnabled(enabled) }
+    }
+
+    fun setRezenOnanceEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsPreferences.setRezenOnanceEnabled(enabled) }
+    }
+
+    fun setLosslessSourcePriority(priority: com.lastwave.app.data.local.LosslessSourcePriority) {
+        viewModelScope.launch { settingsPreferences.setLosslessSourcePriority(priority) }
+    }
+
+    fun setDirectLosslessPlayback(enabled: Boolean) {
+        viewModelScope.launch { settingsPreferences.setDirectLosslessPlayback(enabled) }
+    }
+
+    fun setAutoUpgradeQualityMidStream(enabled: Boolean) {
+        viewModelScope.launch { settingsPreferences.setAutoUpgradeQualityMidStream(enabled) }
     }
 
     fun setAddonEnabled(enabled: Boolean) {
