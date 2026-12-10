@@ -444,6 +444,7 @@
                     android:scheme="spotiflac"
                     android:host="session-grant" />
             </intent-filter>
+        </activity>
         <activity
             android:name="com.lastwave.app.data.lossless.mornye.MornyeSourcesActivity"
             android:exported="false"
