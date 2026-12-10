@@ -36,7 +36,7 @@ class MornyeAuthActivity : Activity() {
         Thread {
             try {
                 val prefs = appCtx.getSharedPreferences(MornyeConfigSync.PREFS_NAME, MODE_PRIVATE)
-                val kind = listOf("qobuz", "tidal", "deezer").firstOrNull { k ->
+                val kind = MornyeConfig.ALL_PROVIDERS.firstOrNull { k ->
                     prefs.getString("pending_state_$k", null) == state
                 } ?: if (MornyeProvider.getSavedSession(appCtx, "qobuz") == null) "qobuz" else "tidal"
 
@@ -59,7 +59,7 @@ class MornyeAuthActivity : Activity() {
                 val req = Request.Builder()
                     .url("${cfg.zarzBase}/session/exchange")
                     .post(body.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .header("User-Agent", "SpotiFLAC-Mobile/$appVer")
+                    .header("User-Agent", cfg.userAgent)
                     .header("Accept", "application/json")
                     .build()
 
@@ -69,6 +69,7 @@ class MornyeAuthActivity : Activity() {
                     if (resp.isSuccessful && json != null &&
                         MornyeProvider.saveSessionFromJson(appCtx, kind, json, installId, keepMissing = false)
                     ) {
+                        MornyeConfigSync.setProviderEnabled(appCtx, kind, true)
                         toast("Mornye $kind connected!")
                     } else {
                         Log.w("MornyeAuthActivity", "Exchange failed HTTP ${resp.code}: $txt")

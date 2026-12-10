@@ -6,16 +6,19 @@ import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import android.widget.Toast
+import com.lastwave.app.data.lossless.AddonTrackMatched
 import com.lastwave.app.data.lossless.LosslessAudioStream
 import com.lastwave.app.data.lossless.LosslessMusicApi
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -48,6 +51,7 @@ private data class TrackCandidate(
     val id: String,
     val hires: Boolean? = null,
     val maxBits: Int = 0,
+    val durationSec: Int = 0,
 )
 
 @Singleton
@@ -79,6 +83,17 @@ class MornyeProvider @Inject constructor(
 
     private val prefs get() = appContext.getSharedPreferences(MornyeConfigSync.PREFS_NAME, Context.MODE_PRIVATE)
 
+    /** True when at least one Laya-supported Mornye source is toggled ON and has a valid saved session. */
+    fun hasAnyActiveProvider(): Boolean {
+        val now = System.currentTimeMillis()
+        return MornyeConfigSync.STREAM_SUPPORTED_PROVIDERS.any { kind ->
+            if (!MornyeConfigSync.isProviderEnabled(appContext, kind)) return@any false
+            val session = getSavedSession(appContext, kind) ?: return@any false
+            val expMs = parseIsoMs(session.expiresAt)
+            expMs <= 0L || expMs > now
+        }
+    }
+
     suspend fun resolveStream(
         title: String,
         artist: String,
@@ -93,53 +108,71 @@ class MornyeProvider @Inject constructor(
         var anyAttempted = false
 
         val wantsHiRes = preferredQuality == LosslessMusicApi.QUALITY_MAX_HI_RES ||
-            preferredQuality == LosslessMusicApi.QUALITY_HI_RES_96
+            preferredQuality == LosslessMusicApi.QUALITY_HI_RES_96 ||
+            preferredQuality == LosslessMusicApi.QUALITY_DOLBY_ATMOS
         val wantsLossy = preferredQuality == LosslessMusicApi.QUALITY_MP3_320 ||
             preferredQuality == LosslessMusicApi.QUALITY_DATA_SAVER
 
-        val qobuzEnabled = MornyeConfigSync.isProviderEnabled(appContext, "qobuz")
-        val tidalEnabled = MornyeConfigSync.isProviderEnabled(appContext, "tidal")
-
         if (wantsLossy) {
-            if (!tidalEnabled) return@withContext null
+            if (!MornyeConfigSync.isProviderEnabled(appContext, "tidal")) return@withContext null
             val tidalSession = getValidSession(cfg, "tidal") ?: return@withContext null
             val ti = findTidalTrack(cfg, title, artist, expectedDurationSeconds) ?: return@withContext null
+            currentCoroutineContext()[AddonTrackMatched]?.matched = true
             val q = if (preferredQuality == LosslessMusicApi.QUALITY_DATA_SAVER) "LOW" else "HIGH"
-            return@withContext fetchTidalStream(cfg, tidalSession, ti.id, listOf(q), expectedDurationSeconds)
+            return@withContext fetchTidalStream(
+                cfg = cfg,
+                session = tidalSession,
+                tidalId = ti.id,
+                qualities = listOf(q),
+                preferredQuality = preferredQuality,
+                expectedDurationSec = ti.durationSec.takeIf { it > 0 } ?: expectedDurationSeconds,
+            )
         }
 
-        val durationMs = expectedDurationSeconds?.takeIf { it > 0 }?.times(1000L)
+        val orderedProviders = (cfg.providerOrder + listOf("qobuz", "tidal"))
+            .map { it.lowercase(Locale.ROOT) }
+            .distinct()
 
-        // 1. Qobuz (only if toggled ON and verified in Mornye Sources)
-        if (qobuzEnabled) {
-            val qSession = getValidSession(cfg, "qobuz")
-            if (qSession != null) {
-                anyAttempted = true
-                val qTrack = findQobuzTrack(cfg, qSession, title, artist, expectedDurationSeconds)
-                if (qTrack != null) {
+        for (kind in orderedProviders) {
+            when (kind) {
+                "qobuz" -> {
+                    if (!MornyeConfigSync.isProviderEnabled(appContext, "qobuz")) continue
+                    val qSession = getValidSession(cfg, "qobuz") ?: continue
+                    anyAttempted = true
+                    val qTrack = findQobuzTrack(cfg, qSession, title, artist, expectedDurationSeconds) ?: continue
+                    currentCoroutineContext()[AddonTrackMatched]?.matched = true
                     val qualities = if (wantsHiRes) listOf("hi-res-max", "cd") else listOf("cd")
-                    fetchQobuzStream(cfg, qSession, qTrack.id, qualities, durationMs)?.let {
-                        return@withContext it
-                    }
+                    val durationSec = qTrack.durationSec.takeIf { it > 0 } ?: expectedDurationSeconds
+                    fetchQobuzStream(
+                        cfg = cfg,
+                        session = qSession,
+                        qobuzId = qTrack.id,
+                        qualities = qualities,
+                        preferredQuality = preferredQuality,
+                        expectedDurationSec = durationSec,
+                    )?.let { return@withContext it }
                 }
-            }
-        }
 
-        // 2. Tidal (only if toggled ON and verified in Mornye Sources)
-        if (tidalEnabled) {
-            val tSession = getValidSession(cfg, "tidal")
-            if (tSession != null) {
-                anyAttempted = true
-                val tTrack = findTidalTrack(cfg, title, artist, expectedDurationSeconds)
-                if (tTrack != null) {
+                "tidal" -> {
+                    if (!MornyeConfigSync.isProviderEnabled(appContext, "tidal")) continue
+                    val tSession = getValidSession(cfg, "tidal") ?: continue
+                    anyAttempted = true
+                    val tTrack = findTidalTrack(cfg, title, artist, expectedDurationSeconds) ?: continue
+                    currentCoroutineContext()[AddonTrackMatched]?.matched = true
                     val tiers = if (wantsHiRes && tTrack.hires != false) {
                         listOf("HI_RES_LOSSLESS", "LOSSLESS")
                     } else {
                         listOf("LOSSLESS")
                     }
-                    fetchTidalStream(cfg, tSession, tTrack.id, tiers, expectedDurationSeconds)?.let {
-                        return@withContext it
-                    }
+                    val durationSec = tTrack.durationSec.takeIf { it > 0 } ?: expectedDurationSeconds
+                    fetchTidalStream(
+                        cfg = cfg,
+                        session = tSession,
+                        tidalId = tTrack.id,
+                        qualities = tiers,
+                        preferredQuality = preferredQuality,
+                        expectedDurationSec = durationSec,
+                    )?.let { return@withContext it }
                 }
             }
         }
@@ -148,6 +181,106 @@ class MornyeProvider @Inject constructor(
             debugToast(lastHttpError!!)
         }
         null
+    }
+
+    /**
+     * Runs a verbose step-by-step diagnostic trace for a test track (default: "Starboy" by
+     * "The Weeknd") across all configured Mornye providers, reporting toggle/session state,
+     * search endpoints & HTTP codes, ticket minting, and `/dl/...` responses.
+     */
+    suspend fun resolveStreamDiagnostic(
+        title: String = "Starboy",
+        artist: String = "The Weeknd",
+        expectedDurationSeconds: Int? = 230,
+    ): String = withContext(Dispatchers.IO) {
+        val lines = mutableListOf<String>()
+        val cfg = configSync.getConfig(forceRefresh = true)
+        lines += "Track: \"$title\" - $artist (active=${hasAnyActiveProvider()})"
+        lines += "Remote config: enabled=${cfg.enabled}, base=${cfg.zarzBase}, order=${cfg.providerOrder.joinToString(",")}"
+        if (!cfg.enabled) {
+            lines += "STOP: Remote config has enabled=false"
+            return@withContext lines.joinToString("\n")
+        }
+
+        for (kind in MornyeConfigSync.ALL_PROVIDERS) {
+            val enabled = MornyeConfigSync.isProviderEnabled(appContext, kind)
+            val saved = getSavedSession(appContext, kind)
+            val expMs = saved?.let { parseIsoMs(it.expiresAt) } ?: 0L
+            val expired = saved != null && expMs > 0L && expMs <= System.currentTimeMillis()
+            val sessionLabel = when {
+                saved == null -> "none"
+                expired -> "EXPIRED (${saved.expiresAt})"
+                else -> "id=${saved.id.take(8)}… exp=${saved.expiresAt.ifBlank { "none" }}"
+            }
+
+            if (kind !in MornyeConfigSync.STREAM_SUPPORTED_PROVIDERS) {
+                lines += "\n[$kind] toggle=${if (enabled) "ON" else "OFF"}, session=$sessionLabel"
+                lines += "  Protocol not present in _laya_ref (only qobuz and tidal have search/ticket/dl specs)."
+                continue
+            }
+
+            lines += "\n[$kind] toggle=${if (enabled) "ON" else "OFF"}, session=$sessionLabel"
+            val session = if (saved != null && !expired) getValidSession(cfg, kind) else null
+            if (session == null) {
+                lines += "  Skipped stream lookup: Verify & grant $kind first."
+                continue
+            }
+
+            when (kind) {
+                "qobuz" -> {
+                    val track = findQobuzTrack(cfg, session, title, artist, expectedDurationSeconds, lines)
+                    if (track == null) {
+                        lines += "  Search returned no matching Qobuz track."
+                    } else {
+                        lines += "  Matched Qobuz id=${track.id} maxBits=${track.maxBits} dur=${track.durationSec}s"
+                        val stream = fetchQobuzStream(
+                            cfg = cfg,
+                            session = session,
+                            qobuzId = track.id,
+                            qualities = listOf("hi-res-max", "cd"),
+                            preferredQuality = LosslessMusicApi.QUALITY_MAX_HI_RES,
+                            expectedDurationSec = track.durationSec.takeIf { it > 0 } ?: expectedDurationSeconds,
+                            diag = lines,
+                        )
+                        if (stream != null) {
+                            lines += "  SUCCESS: ${stream.bitDepth}-bit/${stream.samplingRate}kHz -> ${stream.url.take(120)}"
+                        } else {
+                            lines += "  FAILED: ${lastHttpError ?: "No stream URL in /dl/qbz response"}"
+                        }
+                    }
+                }
+
+                "tidal" -> {
+                    val track = findTidalTrack(cfg, title, artist, expectedDurationSeconds, lines)
+                    if (track == null) {
+                        lines += "  Search returned no matching Tidal track."
+                    } else {
+                        lines += "  Matched Tidal id=${track.id} hires=${track.hires} dur=${track.durationSec}s"
+                        val tiers = if (track.hires != false) listOf("HI_RES_LOSSLESS", "LOSSLESS") else listOf("LOSSLESS")
+                        val stream = fetchTidalStream(
+                            cfg = cfg,
+                            session = session,
+                            tidalId = track.id,
+                            qualities = tiers,
+                            preferredQuality = LosslessMusicApi.QUALITY_MAX_HI_RES,
+                            expectedDurationSec = track.durationSec.takeIf { it > 0 } ?: expectedDurationSeconds,
+                            diag = lines,
+                        )
+                        if (stream != null) {
+                            val summaryUrl = if (stream.url.startsWith("data:")) {
+                                "${stream.url.substringBefore(',')} (length=${stream.url.length})"
+                            } else {
+                                stream.url.take(120)
+                            }
+                            lines += "  SUCCESS: ${stream.bitDepth}-bit/${stream.samplingRate}kHz (${stream.mimeType}) -> $summaryUrl"
+                        } else {
+                            lines += "  FAILED: ${lastHttpError ?: "No stream URL/manifest in /dl/tid response"}"
+                        }
+                    }
+                }
+            }
+        }
+        lines.joinToString("\n")
     }
 
     /** Pre-warms track ID lookups for queued tracks without spending single-use tickets. */
@@ -235,6 +368,7 @@ class MornyeProvider @Inject constructor(
         path: String,
         payload: JSONObject?,
         extraHeaders: Map<String, String> = emptyMap(),
+        diag: MutableList<String>? = null,
     ): JSONObject? {
         val body = payload?.toString()
         val cleanPath = path.substringBefore('?')
@@ -245,20 +379,26 @@ class MornyeProvider @Inject constructor(
             headers.putAll(extraHeaders)
             val resp = executeHttp(method, "${cfg.zarzBase}$path", body, headers) ?: run {
                 lastHttpError = "Mornye $kind network error on $cleanPath"
+                diag?.add("  $method $cleanPath -> network error / timeout")
                 return null
             }
-            if (resp.code in 200..299) return resp.json ?: JSONObject()
+            if (resp.code in 200..299) {
+                diag?.add("  $method $cleanPath -> HTTP ${resp.code}")
+                return resp.json ?: JSONObject()
+            }
 
             val code = resp.json?.optStr("code").orEmpty().uppercase(Locale.ROOT)
             val origin = resp.json?.optStr("origin").orEmpty().lowercase(Locale.ROOT)
 
             if (resp.code == 503 && origin == "provider" && code == "PROVIDER_UNAVAILABLE" && providerRetries < 2) {
                 providerRetries++
+                diag?.add("  $method $cleanPath -> HTTP 503 PROVIDER_UNAVAILABLE (retry $providerRetries)")
                 delay(1_500L)
                 continue
             }
 
             lastHttpError = "Mornye $kind HTTP ${resp.code} $cleanPath${if (code.isNotBlank()) " ($code)" else ""}"
+            diag?.add("  $method $cleanPath -> HTTP ${resp.code} ${code.ifBlank { resp.text.take(80) }}")
 
             if ((resp.code == 401 && code == "SESSION_INVALID") ||
                 (resp.code == 428 && code == "VERIFY_REQUIRED")
@@ -279,13 +419,14 @@ class MornyeProvider @Inject constructor(
         session: MornyeSession,
         provider: String,
         resourceId: String,
+        diag: MutableList<String>? = null,
     ): String? {
         val resourceHash = sha256Hex("$provider:track:${resourceId.lowercase(Locale.ROOT)}")
         val payload = JSONObject()
             .put("capability", "download_ticket")
             .put("provider", provider)
             .put("resource_hash", resourceHash)
-        val resp = signedJson(cfg, kind, session, "POST", "/tickets", payload) ?: return null
+        val resp = signedJson(cfg, kind, session, "POST", "/tickets", payload, diag = diag) ?: return null
         return resp.optStr("ticket_id").ifBlank { resp.optStr("ticket") }.takeIf { it.isNotBlank() }
     }
 
@@ -297,14 +438,25 @@ class MornyeProvider @Inject constructor(
         title: String,
         artist: String,
         expectedDurationSeconds: Int?,
+        diag: MutableList<String>? = null,
     ): TrackCandidate? {
         val cacheKey = "q|${matchingFold(title)}|${matchingFold(artist)}|${expectedDurationSeconds ?: 0}"
-        synchronized(trackIdCache) { trackIdCache[cacheKey] }?.let { return it }
+        if (diag == null) {
+            synchronized(trackIdCache) { trackIdCache[cacheKey] }?.let { return it }
+        }
 
         val queries = matchingQueries(title, artist)
         for (q in queries) {
             val params = "query=${enc(q)}&limit=20&offset=0"
-            val signedResp = signedJson(cfg, "qobuz", session, "GET", "/qbz/track/search?$params&app_id=${cfg.qobuzMetadataId}", null)
+            val signedResp = signedJson(
+                cfg,
+                "qobuz",
+                session,
+                "GET",
+                "/qbz/track/search?$params&app_id=${cfg.qobuzMetadataId}",
+                null,
+                diag = diag,
+            )
             var hit = pickQobuzHit(signedResp, title, artist, expectedDurationSeconds)
 
             if (hit == null) {
@@ -315,6 +467,7 @@ class MornyeProvider @Inject constructor(
                     null,
                     mapOf("User-Agent" to cfg.userAgent, "X-App-Id" to QOBUZ_WIDGET_APP_ID),
                 )
+                diag?.add("  GET qobuz public search ($q) -> HTTP ${pubResp?.code ?: "err"}")
                 hit = pickQobuzHit(pubResp?.json, title, artist, expectedDurationSeconds)
             }
 
@@ -346,15 +499,29 @@ class MornyeProvider @Inject constructor(
             if (id.isBlank()) continue
             val rawTitle = item.optStr("title")
             val versionedTitle = buildVersionedTitle(rawTitle, item.optStr("version"))
-            val itemArtist = item.optJSONObject("performer")?.optStr("name")
-                ?.ifBlank { item.optJSONObject("album")?.optJSONObject("artist")?.optStr("name").orEmpty() }
-                .orEmpty()
+            val performerObj = item.optJSONObject("performer")
+            val albumArtistObj = item.optJSONObject("album")?.optJSONObject("artist")
+            val performerName = performerObj?.optStr("name").orEmpty()
+            val albumArtistName = albumArtistObj?.optStr("name").orEmpty()
+            val itemArtist = performerName.ifBlank { albumArtistName }
+            val performersText = item.optStr("performers").ifBlank { null }
             val durSec = item.optInt("duration", 0)
-            if (!matchesTrack(rawTitle, versionedTitle, itemArtist, durSec, title, artist, expectedDurationSec)) continue
+            if (!matchesTrack(
+                    foundRawTitle = rawTitle,
+                    foundVersionedTitle = versionedTitle,
+                    foundArtist = itemArtist,
+                    foundAlbumArtist = albumArtistName,
+                    foundPerformers = performersText,
+                    foundDurationSec = durSec,
+                    expectedTitle = title,
+                    expectedArtist = artist,
+                    expectedDurationSec = expectedDurationSec,
+                )
+            ) continue
             val bits = item.optInt("maximum_bit_depth", 0)
             val hires = if (item.has("hires_streamable")) item.optBoolean("hires_streamable", true) else null
             if (best == null || bits > best.maxBits) {
-                best = TrackCandidate(id = id, hires = hires, maxBits = bits)
+                best = TrackCandidate(id = id, hires = hires, maxBits = bits, durationSec = durSec)
             }
         }
         return best
@@ -365,25 +532,41 @@ class MornyeProvider @Inject constructor(
         session: MornyeSession,
         qobuzId: String,
         qualities: List<String>,
-        expectedDurationMs: Long?,
+        preferredQuality: Int,
+        expectedDurationSec: Int?,
+        diag: MutableList<String>? = null,
     ): LosslessAudioStream? {
+        val expectedDurationMs = expectedDurationSec?.takeIf { it > 0 }?.times(1000L)
         val trackUrl = "https://open.qobuz.com/track/$qobuzId"
-        for (q in qualities) {
-            val ticketId = mintTicket(cfg, "qobuz", session, "qbz", trackUrl) ?: return null
+        for ((index, q) in qualities.withIndex()) {
+            val ticketId = mintTicket(cfg, "qobuz", session, "qbz", trackUrl, diag = diag) ?: return null
             val payload = JSONObject()
                 .put("quality", q)
                 .put("upload_to_r2", false)
                 .put("id", qobuzId)
                 .put("type", "track")
                 .put("url", trackUrl)
-            val o = signedJson(cfg, "qobuz", session, "POST", "/dl/qbz", payload, mapOf("X-Zarz-Ticket" to ticketId))
-                ?: continue
-            if (o.optBoolean("success", true) == false || o.optStr("error").isNotBlank()) {
-                lastHttpError = "Mornye qobuz error: ${o.optStr("error").ifBlank { "rejected" }}"
+            val o = signedJson(
+                cfg,
+                "qobuz",
+                session,
+                "POST",
+                "/dl/qbz",
+                payload,
+                mapOf("X-Zarz-Ticket" to ticketId),
+                diag = diag,
+            ) ?: continue
+            if (!o.optBoolean("success", true) || o.optStr("error").isNotBlank()) {
+                val err = o.optStr("error").ifBlank { "rejected" }
+                lastHttpError = "Mornye qobuz error: $err"
+                diag?.add("  /dl/qbz [$q] rejected: $err")
                 continue
             }
             val data = o.optJSONObject("data") ?: JSONObject()
-            if (isPreview(o, expectedDurationMs) || isPreview(data, expectedDurationMs)) continue
+            if (isPreview(o, expectedDurationMs) || isPreview(data, expectedDurationMs)) {
+                diag?.add("  /dl/qbz [$q] returned preview sample; skipping")
+                continue
+            }
             val url = sequenceOf(
                 o.optStr("download_url"), o.optStr("url"), o.optStr("link"),
                 data.optStr("download_url"), data.optStr("url"), data.optStr("link"),
@@ -403,6 +586,15 @@ class MornyeProvider @Inject constructor(
                 bits > 16 || rateKhz > 48.0 -> LosslessMusicApi.QUALITY_HI_RES_96
                 else -> LosslessMusicApi.QUALITY_CD_LOSSLESS
             }
+            // If user capped playback at 24/96 and a lower tier remains, step down so StreamingQualityPolicy accepts it.
+            if (preferredQuality == LosslessMusicApi.QUALITY_HI_RES_96 &&
+                formatId == LosslessMusicApi.QUALITY_MAX_HI_RES &&
+                index < qualities.lastIndex
+            ) {
+                diag?.add("  /dl/qbz [$q] returned ${bits}bit/${rateKhz}kHz (>96kHz cap); stepping down")
+                continue
+            }
+            val durationSec = o.optInt("duration", data.optInt("duration", expectedDurationSec ?: 0))
             Log.i(TAG, "Mornye Qobuz resolved id=$qobuzId ($bits-bit/${rateKhz}kHz)")
             return LosslessAudioStream(
                 url = url,
@@ -411,6 +603,7 @@ class MornyeProvider @Inject constructor(
                 samplingRate = rateKhz,
                 formatId = formatId,
                 trackId = qobuzId.toLongOrNull() ?: 0L,
+                durationSeconds = durationSec,
                 sourceName = "Mornye Qobuz",
             )
         }
@@ -449,11 +642,17 @@ class MornyeProvider @Inject constructor(
         title: String,
         artist: String,
         expectedDurationSeconds: Int?,
+        diag: MutableList<String>? = null,
     ): TrackCandidate? {
         val cacheKey = "t|${matchingFold(title)}|${matchingFold(artist)}|${expectedDurationSeconds ?: 0}"
-        synchronized(trackIdCache) { trackIdCache[cacheKey] }?.let { return it }
+        if (diag == null) {
+            synchronized(trackIdCache) { trackIdCache[cacheKey] }?.let { return it }
+        }
 
-        var token = getTidalAccessToken(cfg) ?: return null
+        var token = getTidalAccessToken(cfg) ?: run {
+            diag?.add("  Tidal OAuth token fetch failed")
+            return null
+        }
         val queries = matchingQueries(title, artist)
         for (q in queries) {
             val url = "${cfg.tidalApi}/search/tracks?query=${enc(q)}&limit=10&offset=0&countryCode=US&locale=en_US&deviceType=BROWSER"
@@ -472,6 +671,7 @@ class MornyeProvider @Inject constructor(
                     mapOf("User-Agent" to cfg.userAgent, "Authorization" to "Bearer $token"),
                 )
             }
+            diag?.add("  GET tidal search ($q) -> HTTP ${resp?.code ?: "err"}")
             val items = resp?.json?.optJSONArray("items") ?: continue
             var best: TrackCandidate? = null
             for (i in 0 until items.length()) {
@@ -482,8 +682,20 @@ class MornyeProvider @Inject constructor(
                 val rawTitle = item.optStr("title")
                 val versionedTitle = buildVersionedTitle(rawTitle, item.optStr("version"))
                 val itemArtist = extractTidalArtist(item)
+                val albumArtist = item.optJSONObject("album")?.optJSONObject("artist")?.optStr("name").orEmpty()
                 val durSec = item.optInt("duration", 0)
-                if (!matchesTrack(rawTitle, versionedTitle, itemArtist, durSec, title, artist, expectedDurationSeconds)) continue
+                if (!matchesTrack(
+                        foundRawTitle = rawTitle,
+                        foundVersionedTitle = versionedTitle,
+                        foundArtist = itemArtist,
+                        foundAlbumArtist = albumArtist,
+                        foundPerformers = null,
+                        foundDurationSec = durSec,
+                        expectedTitle = title,
+                        expectedArtist = artist,
+                        expectedDurationSec = expectedDurationSeconds,
+                    )
+                ) continue
                 val quality = item.optStr("audioQuality")
                 val tags = item.optJSONObject("mediaMetadata")?.optJSONArray("tags")
                 var hasHiResTag = false
@@ -497,6 +709,7 @@ class MornyeProvider @Inject constructor(
                     id = id,
                     hires = if (isHiRes) true else if (quality.isNotBlank()) false else null,
                     maxBits = if (isHiRes) 24 else 16,
+                    durationSec = durSec,
                 )
                 if (best == null || (cand.hires == true && best.hires != true)) best = cand
             }
@@ -513,25 +726,44 @@ class MornyeProvider @Inject constructor(
         session: MornyeSession,
         tidalId: String,
         qualities: List<String>,
+        preferredQuality: Int,
         expectedDurationSec: Int?,
+        diag: MutableList<String>? = null,
     ): LosslessAudioStream? {
         val expectedMs = expectedDurationSec?.takeIf { it > 0 }?.times(1000L)
-        for (q in qualities) {
-            val ticketId = mintTicket(cfg, "tidal", session, "tid", tidalId) ?: return null
+        for ((index, q) in qualities.withIndex()) {
+            val ticketId = mintTicket(cfg, "tidal", session, "tid", tidalId, diag = diag) ?: return null
             val payload = JSONObject().put("id", tidalId).put("quality", q)
-            val o = signedJson(cfg, "tidal", session, "POST", "/dl/tid", payload, mapOf("X-Zarz-Ticket" to ticketId))
-                ?: continue
-            val data = o.optJSONObject("data") ?: continue
-            if (isPreview(data, expectedMs)) continue
+            val o = signedJson(
+                cfg,
+                "tidal",
+                session,
+                "POST",
+                "/dl/tid",
+                payload,
+                mapOf("X-Zarz-Ticket" to ticketId),
+                diag = diag,
+            ) ?: continue
+            if (!o.optBoolean("success", true) || o.optStr("error").isNotBlank()) {
+                val err = o.optStr("error").ifBlank { "rejected" }
+                lastHttpError = "Mornye tidal error: $err"
+                diag?.add("  /dl/tid [$q] rejected: $err")
+                continue
+            }
+            val data = o.optJSONObject("data") ?: o
+            if (isPreview(data, expectedMs)) {
+                diag?.add("  /dl/tid [$q] returned preview sample; skipping")
+                continue
+            }
 
-            val rawRate = data.optDouble("sampleRate", 0.0)
+            val rawRate = data.optDouble("sampleRate", o.optDouble("sampleRate", 0.0))
             val rateKhz = when {
                 rawRate > 1000.0 -> rawRate / 1000.0
                 rawRate > 0.0 -> rawRate
                 else -> 44.1
             }
-            val rawBits = data.optInt("bitDepth", 0)
-            val audioQuality = data.optStr("audioQuality").uppercase(Locale.ROOT)
+            val rawBits = data.optInt("bitDepth", o.optInt("bitDepth", 0))
+            val audioQuality = data.optStr("audioQuality").ifBlank { o.optStr("audioQuality") }.uppercase(Locale.ROOT)
             val isLossy = q == "HIGH" || q == "LOW" || audioQuality == "HIGH" || audioQuality == "LOW"
             val bits = when {
                 isLossy -> 0
@@ -546,6 +778,7 @@ class MornyeProvider @Inject constructor(
                 bits > 16 || rateKhz > 48.0 -> LosslessMusicApi.QUALITY_HI_RES_96
                 else -> LosslessMusicApi.QUALITY_CD_LOSSLESS
             }
+            val durationSec = data.optInt("duration", expectedDurationSec ?: 0)
 
             val manifestB64 = data.optStr("manifest")
             if (manifestB64.isNotBlank()) {
@@ -553,18 +786,35 @@ class MornyeProvider @Inject constructor(
                     String(Base64.decode(manifestB64, Base64.DEFAULT), Charsets.UTF_8)
                 }.getOrDefault("")
                 if (Regex("""<(?:[\w.-]+:)?MPD(?:\s|>)""", RegexOption.IGNORE_CASE).containsMatchIn(decoded)) {
-                    if (Regex("""ContentProtection""", RegexOption.IGNORE_CASE).containsMatchIn(decoded)) continue
+                    if (Regex("""ContentProtection""", RegexOption.IGNORE_CASE).containsMatchIn(decoded)) {
+                        diag?.add("  /dl/tid [$q] MPD has ContentProtection; skipping")
+                        continue
+                    }
                     val dataUrl = "data:application/dash+xml;base64,${manifestB64.replace("\n", "").replace("\r", "")}"
                     val mRate = LosslessMusicApi.manifestSampleRateOf(dataUrl)?.let { it / 1000.0 } ?: rateKhz
                     val mBits = LosslessMusicApi.manifestBitDepthOf(dataUrl) ?: bits
+                    val mFormatId = when {
+                        isLossy -> formatId
+                        mBits > 16 && mRate > 96.0 -> LosslessMusicApi.QUALITY_MAX_HI_RES
+                        mBits > 16 || mRate > 48.0 -> LosslessMusicApi.QUALITY_HI_RES_96
+                        else -> LosslessMusicApi.QUALITY_CD_LOSSLESS
+                    }
+                    if (preferredQuality == LosslessMusicApi.QUALITY_HI_RES_96 &&
+                        mFormatId == LosslessMusicApi.QUALITY_MAX_HI_RES &&
+                        index < qualities.lastIndex
+                    ) {
+                        diag?.add("  /dl/tid [$q] DASH ${mBits}bit/${mRate}kHz (>96kHz cap); stepping down")
+                        continue
+                    }
                     Log.i(TAG, "Mornye Tidal DASH resolved id=$tidalId ($mBits-bit/${mRate}kHz)")
                     return LosslessAudioStream(
                         url = dataUrl,
                         mimeType = "application/dash+xml",
                         bitDepth = mBits,
                         samplingRate = mRate,
-                        formatId = formatId,
+                        formatId = mFormatId,
                         trackId = tidalId.toLongOrNull() ?: 0L,
+                        durationSeconds = durationSec,
                         sourceName = "Mornye Tidal",
                     )
                 }
@@ -572,6 +822,13 @@ class MornyeProvider @Inject constructor(
                 val urls = bts?.optJSONArray("urls")
                 val directUrl = urls?.optString(0)?.takeIf { it.startsWith("http") }
                 if (directUrl != null && urls.length() == 1) {
+                    if (preferredQuality == LosslessMusicApi.QUALITY_HI_RES_96 &&
+                        formatId == LosslessMusicApi.QUALITY_MAX_HI_RES &&
+                        index < qualities.lastIndex
+                    ) {
+                        diag?.add("  /dl/tid [$q] BTS ${bits}bit/${rateKhz}kHz (>96kHz cap); stepping down")
+                        continue
+                    }
                     val mime = bts.optStr("mimeType").lowercase(Locale.ROOT)
                         .ifBlank { if (isLossy) "audio/mp4" else "audio/flac" }
                     Log.i(TAG, "Mornye Tidal BTS resolved id=$tidalId ($bits-bit/${rateKhz}kHz)")
@@ -582,6 +839,7 @@ class MornyeProvider @Inject constructor(
                         samplingRate = rateKhz,
                         formatId = formatId,
                         trackId = tidalId.toLongOrNull() ?: 0L,
+                        durationSeconds = durationSec,
                         sourceName = "Mornye Tidal",
                     )
                 }
@@ -589,6 +847,13 @@ class MornyeProvider @Inject constructor(
 
             val directUrl = data.optStr("url").takeIf { it.startsWith("http") }
             if (directUrl != null) {
+                if (preferredQuality == LosslessMusicApi.QUALITY_HI_RES_96 &&
+                    formatId == LosslessMusicApi.QUALITY_MAX_HI_RES &&
+                    index < qualities.lastIndex
+                ) {
+                    diag?.add("  /dl/tid [$q] direct ${bits}bit/${rateKhz}kHz (>96kHz cap); stepping down")
+                    continue
+                }
                 return LosslessAudioStream(
                     url = directUrl,
                     mimeType = if (isLossy) "audio/mp4" else "audio/flac",
@@ -596,6 +861,7 @@ class MornyeProvider @Inject constructor(
                     samplingRate = rateKhz,
                     formatId = formatId,
                     trackId = tidalId.toLongOrNull() ?: 0L,
+                    durationSeconds = durationSec,
                     sourceName = "Mornye Tidal",
                 )
             }
@@ -630,18 +896,34 @@ class MornyeProvider @Inject constructor(
         foundRawTitle: String,
         foundVersionedTitle: String,
         foundArtist: String,
+        foundAlbumArtist: String,
+        foundPerformers: String?,
         foundDurationSec: Int,
         expectedTitle: String,
         expectedArtist: String,
         expectedDurationSec: Int?,
     ): Boolean {
-        val wantTitle = matchingTitle(expectedTitle)
-        if (wantTitle.isBlank()) return false
+        val expectedParsed = LosslessMusicApi.parseTitle(expectedTitle, expectedArtist)
+        val wantBase = LosslessMusicApi.normalizeText(
+            LosslessMusicApi.cleanForSearch(expectedParsed.core.ifBlank { expectedTitle }),
+        )
+        val wantStripped = matchingTitle(expectedTitle)
+        if (wantBase.isBlank() && wantStripped.isBlank()) return false
 
-        val rawFold = matchingTitle(foundRawTitle)
-        val verFold = matchingTitle(foundVersionedTitle)
+        val rawParsed = LosslessMusicApi.parseTitle(foundRawTitle, foundArtist)
+        val verParsed = LosslessMusicApi.parseTitle(foundVersionedTitle, foundArtist)
+        val candTitles = setOf(
+            LosslessMusicApi.normalizeText(LosslessMusicApi.cleanForSearch(rawParsed.core.ifBlank { foundRawTitle })),
+            LosslessMusicApi.normalizeText(LosslessMusicApi.cleanForSearch(verParsed.core.ifBlank { foundVersionedTitle })),
+            matchingTitle(foundRawTitle),
+            matchingTitle(foundVersionedTitle),
+        ).filter { it.isNotBlank() }
 
-        val blockedVariant = listOf("karaoke", "instrumental", "live", "remix", "acoustic", "slowed", "sped up")
+        val titleMatches = (wantBase.isNotBlank() && wantBase in candTitles) ||
+            (wantStripped.isNotBlank() && wantStripped in candTitles)
+        if (!titleMatches) return false
+
+        val blockedVariant = listOf("karaoke", "instrumental", "live", "remix", "acoustic", "slowed", "sped up", "tribute")
         val wantFoldFull = matchingFold(expectedTitle)
         val foundFoldFull = matchingFold(foundVersionedTitle)
         for (kw in blockedVariant) {
@@ -650,35 +932,19 @@ class MornyeProvider @Inject constructor(
             if (foundHas && !wantHas) return false
         }
 
-        if (rawFold != wantTitle && verFold != wantTitle) return false
-        if (!matchingArtists(expectedArtist, foundArtist)) return false
+        val artistMatches = (expectedArtist.isNotBlank() &&
+            LosslessMusicApi.isVerifiedArtistMatch(expectedArtist, foundArtist, foundAlbumArtist, foundPerformers)) ||
+            matchingArtists(expectedArtist, foundArtist)
+        if (!artistMatches) return false
+
         if (expectedDurationSec != null && expectedDurationSec > 0 && foundDurationSec > 0) {
             if (expectedDurationSec > 45 && foundDurationSec <= 35) return false
-            if (abs(expectedDurationSec - foundDurationSec) > 12) return false
+            if (abs(expectedDurationSec - foundDurationSec) > 45) return false
         }
         return true
     }
 
-    private fun stripAnnotations(value: String): String {
-        return value
-            .substringBefore(" | ")
-            .replace(
-                Regex(
-                    """[([]\s*(?:(?:feat\.?|ft\.?|featuring|with)\s+[^)\]]+|from\s+["“][^)\]]+["”]\s*|official\s+(?:audio|video|music\s+video|lyric\s+video|visualizer)|lyrics?|lyric\s+video|audio|visualizer|hd|hq|explicit|clean|album\s+version|radio\s+edit|single\s+version|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?)\s*[)\]]""",
-                    RegexOption.IGNORE_CASE,
-                ),
-                " ",
-            )
-            .replace(
-                Regex(
-                    """\s+[-–—]\s+(?:(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|radio\s+edit|album\s+version|single\s+version|official\s+(?:audio|video))$""",
-                    RegexOption.IGNORE_CASE,
-                ),
-                "",
-            )
-            .replace(Regex("""\s+"""), " ")
-            .trim()
-    }
+    private fun stripAnnotations(value: String): String = LosslessMusicApi.cleanForSearch(value)
 
     private fun matchingFold(value: String): String {
         val nfd = Normalizer.normalize(value, Normalizer.Form.NFD).replace(Regex("""[\u0300-\u036f]"""), "")
@@ -718,16 +984,22 @@ class MornyeProvider @Inject constructor(
     }
 
     private fun matchingQueries(title: String, artist: String): List<String> {
-        val full = title.trim()
-        if (full.isBlank()) return emptyList()
-        val main = cleanArtist(artist.split(',').firstOrNull().orEmpty())
-        val stripped = stripAnnotations(full)
+        val raw = title.trim()
+        if (raw.isBlank()) return emptyList()
+        val parsed = LosslessMusicApi.parseTitle(raw, artist)
+        val cleanBase = LosslessMusicApi.cleanForSearch(parsed.core.ifBlank { raw }).ifBlank { raw }
+        val cleanFull = LosslessMusicApi.cleanForSearch(raw).ifBlank { raw }
+        val main = cleanArtist(
+            artist.split(Regex("""\s*(?:[,;&]|\s+(?:feat\.?|ft\.?|featuring)\s+)\s*""", RegexOption.IGNORE_CASE))
+                .firstOrNull().orEmpty(),
+        )
         return buildList {
-            if (stripped != full && main.isNotBlank()) add("$stripped $main")
-            if (main.isNotBlank()) add("$full $main")
-            if (stripped != full) add(stripped)
-            add(full)
-        }.map { it.replace(Regex("""\s+"""), " ").trim() }.distinct()
+            if (main.isNotBlank()) add("$cleanBase $main")
+            if (cleanFull != cleanBase && main.isNotBlank()) add("$cleanFull $main")
+            add(cleanBase)
+            if (cleanFull != cleanBase) add(cleanFull)
+            if (raw != cleanFull && raw != cleanBase) add(raw)
+        }.map { it.replace(Regex("""\s+"""), " ").trim() }.filter { it.isNotBlank() }.distinct()
     }
 
     private fun isPreview(data: JSONObject, wantMs: Long?): Boolean {
@@ -748,6 +1020,9 @@ class MornyeProvider @Inject constructor(
     ): HttpResp? = runCatching {
         val builder = Request.Builder().url(url)
             .header("Accept", "application/json")
+        if (url.contains("zarz.moe", ignoreCase = true)) {
+            builder.cacheControl(CacheControl.FORCE_NETWORK)
+        }
         headers.forEach { (k, v) -> builder.header(k, v) }
         val reqBody = body?.toRequestBody(contentType.toMediaType())
         when (method.uppercase(Locale.ROOT)) {
@@ -799,12 +1074,22 @@ class MornyeProvider @Inject constructor(
 
         fun parseIsoMs(raw: String?): Long {
             if (raw.isNullOrBlank()) return 0L
-            val trimmed = raw.replace(Regex("""(\.\d{3})\d+(Z|[+-]\d{2}:?\d{2})$"""), "$1$2")
-            for (pattern in listOf("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", "yyyy-MM-dd'T'HH:mm:ss'Z'")) {
+            val normalized = raw.trim()
+                .replace(Regex("""(\.\d{3})\d+(Z|[+-]\d{2}:?\d{2})$"""), "$1$2")
+                .replace(Regex("""[+-]00:?00$"""), "Z")
+            val patterns = listOf(
+                "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
+                "yyyy-MM-dd'T'HH:mm:ssXXX",
+                "yyyy-MM-dd'T'HH:mm:ss.SSSXX",
+                "yyyy-MM-dd'T'HH:mm:ssXX",
+            )
+            for (pattern in patterns) {
                 val parsed = runCatching {
                     SimpleDateFormat(pattern, Locale.US).apply {
                         timeZone = TimeZone.getTimeZone("UTC")
-                    }.parse(trimmed)?.time
+                    }.parse(normalized)?.time
                 }.getOrNull()
                 if (parsed != null) return parsed
             }

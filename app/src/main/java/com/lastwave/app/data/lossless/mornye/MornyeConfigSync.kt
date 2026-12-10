@@ -191,13 +191,18 @@ class MornyeConfigSync @Inject constructor(
     }
 
     private fun parseRegistryJson(raw: String, base: MornyeConfig): MornyeConfig = runCatching {
-        val root = JSONObject(raw)
-        val arr = root.optJSONArray("extensions") ?: return base
+        val trimmed = raw.trim()
+        val arr = if (trimmed.startsWith("[")) {
+            JSONArray(trimmed)
+        } else {
+            JSONObject(trimmed).optJSONArray("extensions") ?: return base
+        }
         var q = base.qobuzApp
         var t = base.tidalApp
         var ap = base.appleApp
         var am = base.amazonApp
         var dz = base.deezerApp
+        var rs = base.resonanceApp
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             val id = item.optString("id", "").trim()
@@ -209,9 +214,17 @@ class MornyeConfigSync @Inject constructor(
                 "apple-music" -> ap = "$id@$ver"
                 "amazon" -> am = "$id@$ver"
                 "deezer" -> dz = "$id@$ver"
+                "resonance" -> rs = "$id@$ver"
             }
         }
-        base.copy(qobuzApp = q, tidalApp = t, appleApp = ap, amazonApp = am, deezerApp = dz)
+        base.copy(
+            qobuzApp = q,
+            tidalApp = t,
+            appleApp = ap,
+            amazonApp = am,
+            deezerApp = dz,
+            resonanceApp = rs,
+        )
     }.getOrDefault(base)
 
     private fun fetchLatestMornyeUserAgent(): String? = runCatching {
@@ -249,6 +262,11 @@ class MornyeConfigSync @Inject constructor(
             "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/main/registry.json"
         const val MORNYE_LATEST_RELEASE_API =
             "https://api.github.com/repos/mornyeapp/Mornye/releases/latest"
+
+        val STREAM_SUPPORTED_PROVIDERS = setOf("qobuz", "tidal")
+
+        fun isStreamSupported(kind: String): Boolean =
+            kind.lowercase() in STREAM_SUPPORTED_PROVIDERS
 
         fun loadCached(context: Context): MornyeConfig {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

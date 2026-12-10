@@ -2,6 +2,7 @@ package com.lastwave.app.data.lossless.mornye
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -11,6 +12,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -22,6 +24,16 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.lastwave.app.data.lossless.LosslessMusicApi
+import dagger.hilt.EntryPoint
+import dagger.hilt.InstallIn
+import dagger.hilt.android.EntryPointAccessors
+import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -34,15 +46,23 @@ import java.util.concurrent.TimeUnit
 
 class MornyeSourcesActivity : Activity() {
 
+    @EntryPoint
+    @InstallIn(SingletonComponent::class)
+    internal interface MornyeActivityEntryPoint {
+        fun mornyeConfigSync(): MornyeConfigSync
+        fun mornyeProvider(): MornyeProvider
+        fun losslessMusicApi(): LosslessMusicApi
+    }
+
     private data class ProviderMeta(val id: String, val label: String, val note: String)
 
     private val providers = listOf(
         ProviderMeta("qobuz", "Qobuz", "Hi-Res 24-bit & CD FLAC"),
         ProviderMeta("tidal", "Tidal", "Hi-Res & CD FLAC (DASH / BTS)"),
-        ProviderMeta("apple", "Apple Music", "ALAC Lossless & Dolby Atmos"),
-        ProviderMeta("amazon", "Amazon Music", "Ultra HD FLAC & Dolby Atmos"),
-        ProviderMeta("deezer", "Deezer", "CD 16-bit FLAC"),
-        ProviderMeta("resonance", "Resonance", "Custom lossless source"),
+        ProviderMeta("apple", "Apple Music", "Verify only · stream protocol not in Laya"),
+        ProviderMeta("amazon", "Amazon Music", "Verify only · stream protocol not in Laya"),
+        ProviderMeta("deezer", "Deezer", "Verify only · stream protocol not in Laya"),
+        ProviderMeta("resonance", "Resonance", "Verify only · stream protocol not in Laya"),
     )
 
     private val httpClient = OkHttpClient.Builder()
@@ -51,9 +71,16 @@ class MornyeSourcesActivity : Activity() {
         .callTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val entryPoint by lazy {
+        EntryPointAccessors.fromApplication(applicationContext, MornyeActivityEntryPoint::class.java)
+    }
+
     private lateinit var rootFrame: FrameLayout
     private lateinit var listContainer: LinearLayout
     private lateinit var statusBanner: TextView
+    private lateinit var testTrackBtn: Button
+    private lateinit var diagnosticView: TextView
     private var webOverlay: LinearLayout? = null
     private var activeWebView: WebView? = null
     private var activeVerifyKind: String? = null
@@ -84,22 +111,43 @@ class MornyeSourcesActivity : Activity() {
             setPadding(dp(12), 0, 0, 0)
         }
         headerRow.addView(backBtn)
-        headerRow.addView(titleView)
+        headerRow.addView(titleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        testTrackBtn = makePillButton("Test Track", "#10B981") { runStarboyDiagnostic() }
+        headerRow.addView(testTrackBtn)
         mainCol.addView(headerRow)
 
         statusBanner = TextView(this).apply {
             text = "Toggle the sources you want and tap Verify one by one."
             setTextColor(Color.parseColor("#B0B3C2"))
             textSize = 13f
-            setPadding(0, 0, 0, dp(14))
+            setPadding(0, 0, 0, dp(12))
         }
         mainCol.addView(statusBanner)
+
+        diagnosticView = TextView(this).apply {
+            visibility = View.GONE
+            setTextIsSelectable(true)
+            setTextColor(Color.parseColor("#E5E7EB"))
+            typeface = Typeface.MONOSPACE
+            textSize = 11.5f
+            background = roundedBg("#16171D", 12)
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        val diagLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { bottomMargin = dp(12) }
 
         listContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        val scroll = ScrollView(this).apply {
+        val contentWrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(diagnosticView, diagLp)
             addView(listContainer)
+        }
+        val scroll = ScrollView(this).apply {
+            addView(contentWrapper)
         }
         mainCol.addView(
             scroll,
@@ -112,6 +160,11 @@ class MornyeSourcesActivity : Activity() {
         )
         setContentView(rootFrame)
         renderCards()
+
+        uiScope.launch {
+            runCatching { entryPoint.mornyeConfigSync().getConfig(forceRefresh = true) }
+            renderCards()
+        }
     }
 
     private fun renderCards() {
@@ -209,9 +262,9 @@ class MornyeSourcesActivity : Activity() {
 
     private fun startVerification(p: ProviderMeta) {
         setBanner("Contacting Zarz for ${p.label}...")
-        Thread {
+        uiScope.launch(Dispatchers.IO) {
             try {
-                val cfg = MornyeConfigSync.loadCached(applicationContext)
+                val cfg = entryPoint.mornyeConfigSync().getConfig(forceRefresh = true)
                 val installId = MornyeProvider.getOrCreateInstallId(applicationContext, p.id)
                 val appVer = cfg.appVersionOf(p.id)
                 val url = "${cfg.zarzBase}/bootstrap?app_version=${MornyeProvider.enc(appVer)}&install_id=${MornyeProvider.enc(installId)}"
@@ -257,10 +310,74 @@ class MornyeSourcesActivity : Activity() {
             } catch (e: Exception) {
                 runOnUiThread { setBanner("${p.label} error: ${e.message}") }
             }
-        }.start()
+        }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
+    private fun runStarboyDiagnostic() {
+        testTrackBtn.isEnabled = false
+        setBanner("Resolving \"Starboy\" by \"The Weeknd\" across Mornye...")
+        diagnosticView.visibility = View.VISIBLE
+        diagnosticView.text = "Running diagnostic for \"Starboy\" - \"The Weeknd\"..."
+        uiScope.launch {
+            try {
+                val trace = entryPoint.mornyeProvider().resolveStreamDiagnostic(
+                    title = "Starboy",
+                    artist = "The Weeknd",
+                    expectedDurationSeconds = 230,
+                )
+                val apiStream = entryPoint.losslessMusicApi().resolveStream(
+                    title = "Starboy",
+                    artist = "The Weeknd",
+                    expectedDurationSeconds = 230,
+                )
+                val apiSummary = if (apiStream != null) {
+                    val urlSummary = if (apiStream.url.startsWith("data:")) {
+                        "${apiStream.url.substringBefore(',')} (length=${apiStream.url.length})"
+                    } else {
+                        apiStream.url
+                    }
+                    "\n[LosslessMusicApi.resolveStream]\n" +
+                        "  source=${apiStream.sourceName}, mime=${apiStream.mimeType}, " +
+                        "${apiStream.bitDepth}-bit/${apiStream.samplingRate}kHz, formatId=${apiStream.formatId}\n" +
+                        "  url=$urlSummary"
+                } else {
+                    "\n[LosslessMusicApi.resolveStream]\n  returned null (coolingDown=${entryPoint.losslessMusicApi().isCoolingDown}, " +
+                        "hasActiveMornye=${entryPoint.losslessMusicApi().hasActiveMornyeSources()})"
+                }
+                diagnosticView.text = "$trace\n$apiSummary"
+                setBanner(
+                    if (apiStream != null) {
+                        "Starboy resolved via ${apiStream.sourceName ?: "Lossless"} (${apiStream.bitDepth}-bit/${apiStream.samplingRate}kHz)!"
+                    } else {
+                        "Starboy did not resolve — check trace below."
+                    },
+                )
+            } catch (e: Exception) {
+                diagnosticView.text = "Diagnostic failed: ${e.javaClass.simpleName}: ${e.message}"
+                setBanner("Starboy test error: ${e.message}")
+            } finally {
+                testTrackBtn.isEnabled = true
+            }
+        }
+    }
+
+    private inner class MornyeGrantBridge(private val provider: ProviderMeta) {
+        @JavascriptInterface
+        fun postMessage(payload: String?) {
+            val raw = payload?.trim().orEmpty()
+            if (raw.isBlank()) return
+            runOnUiThread {
+                if (raw.startsWith("gr_")) {
+                    closeWebView()
+                    exchangeGrant(provider, raw)
+                } else {
+                    handlePossibleGrant(provider, raw)
+                }
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled", "AddJavascriptInterface")
     private fun openVerifyWebView(p: ProviderMeta, url: String) {
         closeWebView()
         activeVerifyKind = p.id
@@ -295,9 +412,18 @@ class MornyeSourcesActivity : Activity() {
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            settings.userAgentString = settings.userAgentString.replace("; wv", "")
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            addJavascriptInterface(MornyeGrantBridge(p), "MornyeGrant")
             webViewClient = object : WebViewClient() {
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    val target = url.orEmpty()
+                    if (handlePossibleGrant(p, target)) {
+                        view?.stopLoading()
+                    }
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val target = request?.url?.toString().orEmpty()
                     return handlePossibleGrant(p, target)
@@ -324,9 +450,19 @@ class MornyeSourcesActivity : Activity() {
     }
 
     private fun handlePossibleGrant(p: ProviderMeta, url: String): Boolean {
-        if (!url.startsWith("mornye://") && !url.startsWith("spotiflac://")) return false
-        val uri = Uri.parse(url)
-        val grant = uri.getQueryParameter("grant") ?: uri.getQueryParameter("code")
+        val isGrantScheme = url.startsWith("mornye://") ||
+            url.startsWith("spotiflac://") ||
+            url.startsWith("gr_") ||
+            url.contains("grant=gr_")
+        if (!isGrantScheme) return false
+        val grant = if (url.startsWith("gr_")) {
+            url.trim()
+        } else {
+            val uri = Uri.parse(url)
+            uri.getQueryParameter("grant")
+                ?: uri.getQueryParameter("code")
+                ?: uri.getQueryParameter("token")
+        }
         closeWebView()
         if (grant.isNullOrBlank()) {
             setBanner("${p.label} callback missing grant.")
@@ -437,6 +573,7 @@ class MornyeSourcesActivity : Activity() {
     }
 
     override fun onDestroy() {
+        uiScope.cancel()
         closeWebView()
         super.onDestroy()
     }
@@ -453,8 +590,8 @@ class MornyeSourcesActivity : Activity() {
             textSize = 13f
             background = roundedBg(bgHex, 10)
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            minimumHeight = 0
-            minHeight = 0
+            minimumHeight = dp(48)
+            minHeight = dp(48)
             minimumWidth = 0
             minWidth = 0
             setOnClickListener { onClick() }
