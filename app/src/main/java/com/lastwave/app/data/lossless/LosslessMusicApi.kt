@@ -797,7 +797,7 @@ class LosslessMusicApi @Inject constructor(
 
         // Overlaps the CDN handshake with the addon search/stream round trips.
         hybridServer.prewarm()
-        val budgetMs = timeoutMs ?: RESOLVE_BUDGET_MS
+        val budgetMs = maxOf(timeoutMs ?: RESOLVE_BUDGET_MS, 25_000L)
         withTimeoutOrNull(budgetMs) {
             resolveStreamInternal(
                 title = title,
