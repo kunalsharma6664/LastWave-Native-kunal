@@ -174,7 +174,38 @@ fun ModulesScreen(
             modifier = Modifier.fillMaxSize().padding(padding),
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
+        ) {// --- Mornye Lossless Sources ---
+            item {
+                Card(
+                    onClick = {
+                        textContext.startActivity(
+                            android.content.Intent(
+                                textContext,
+                                com.lastwave.app.data.lossless.mornye.MornyeSourcesActivity::class.java,
+                            )
+                        )
+                    },
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    ),
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        Text(
+                            "Mornye Lossless Sources",
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Toggle & verify Qobuz, Tidal, Apple, Amazon, Deezer, Resonance",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
             // --- Section 1: HTTP Addons ---
             item {
                 Text(
