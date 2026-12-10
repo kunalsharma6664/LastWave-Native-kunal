@@ -478,12 +478,36 @@ internal fun TrackDownloadManager.parseTidalDashManifest(baseUrl: String): Parse
         }
         if (xmlStr.isBlank()) return@runCatching null
 
-        val initMatch = Regex("""initialization=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(xmlStr)
-            ?: Regex("""<Initialization\s+[^>]*sourceURL=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(xmlStr)
-            ?: Regex("""sourceURL=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(xmlStr)
+        // Multi-representation Tidal MPDs may list a low-bitrate AAC stream first; pick FLAC/ALAC or highest bandwidth.
+        val repMatches = Regex(
+            """<Representation\b([^>]*)>(?:([\s\S]*?)</Representation>)?""",
+            RegexOption.IGNORE_CASE,
+        ).findAll(xmlStr).toList()
+        val chosenRep = repMatches.maxWithOrNull(
+            compareBy<MatchResult>(
+                {
+                    val combined = it.groupValues[1] + " " + it.groupValues[2]
+                    combined.contains("flac", ignoreCase = true) || combined.contains("alac", ignoreCase = true)
+                },
+                {
+                    Regex("""\bbandwidth=["'](\d+)["']""", RegexOption.IGNORE_CASE)
+                        .find(it.groupValues[1])?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+                },
+            ),
+        )
+        val repScope = chosenRep?.value?.takeIf {
+            it.contains("initialization=", ignoreCase = true) ||
+                it.contains("<Initialization", ignoreCase = true) ||
+                it.contains("<SegmentURL", ignoreCase = true)
+        } ?: xmlStr
+
+        val initMatch = Regex("""initialization=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(repScope)
+            ?: Regex("""<Initialization\s+[^>]*sourceURL=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(repScope)
+            ?: Regex("""sourceURL=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(repScope)
             ?: return@runCatching null
 
-        val baseMatch = Regex("""<BaseURL[^>]*>([^<]+)</BaseURL>""", RegexOption.IGNORE_CASE).find(xmlStr)
+        val baseMatch = Regex("""<BaseURL[^>]*>([^<]+)</BaseURL>""", RegexOption.IGNORE_CASE).find(repScope)
+            ?: Regex("""<BaseURL[^>]*>([^<]+)</BaseURL>""", RegexOption.IGNORE_CASE).find(xmlStr)
         val baseUrlPrefix = baseMatch?.groupValues?.get(1)?.trim()?.replace("&amp;", "&")
             ?: if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
                 trimmed.substringBeforeLast('/') + "/"
@@ -497,7 +521,7 @@ internal fun TrackDownloadManager.parseTidalDashManifest(baseUrl: String): Parse
         val explicitSegmentMatches = Regex(
             """<SegmentURL\b[^>]*\bmedia=["']([^"']+)["']""",
             RegexOption.IGNORE_CASE,
-        ).findAll(xmlStr).map { resolveManifestUrl(baseUrlPrefix, it.groupValues[1]) }
+        ).findAll(repScope).map { resolveManifestUrl(baseUrlPrefix, it.groupValues[1]) }
             .filter { it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true) }
             .toList()
 
@@ -505,9 +529,9 @@ internal fun TrackDownloadManager.parseTidalDashManifest(baseUrl: String): Parse
             explicitSegmentMatches.any { it.contains("\$Number") }
         val resolvedExplicitUrls = if (!hasNumberTemplate) explicitSegmentMatches else emptyList()
 
-        val mediaMatch = Regex("""media=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(xmlStr)
-            ?: Regex("""<SegmentTemplate\s+[^>]*media=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(xmlStr)
-            ?: Regex("""<SegmentURL\s+[^>]*media=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(xmlStr)
+        val mediaMatch = Regex("""media=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(repScope)
+            ?: Regex("""<SegmentTemplate\s+[^>]*media=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(repScope)
+            ?: Regex("""<SegmentURL\s+[^>]*media=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(repScope)
             ?: if (resolvedExplicitUrls.isNotEmpty()) null else return@runCatching null
         val mediaTemplate = resolvedExplicitUrls.firstOrNull()
             ?: resolveManifestUrl(baseUrlPrefix, mediaMatch!!.groupValues[1])
@@ -515,7 +539,8 @@ internal fun TrackDownloadManager.parseTidalDashManifest(baseUrl: String): Parse
             return@runCatching null
         }
 
-        val codec = Regex("""codecs=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(xmlStr)
+        val codec = Regex("""codecs=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(chosenRep?.groupValues?.get(1) ?: repScope)
             ?.groupValues
             ?.get(1)
             ?.trim()
@@ -525,7 +550,7 @@ internal fun TrackDownloadManager.parseTidalDashManifest(baseUrl: String): Parse
         var count = resolvedExplicitUrls.size
         if (count <= 0) {
             val sRegex = Regex("""<S\s+[^>]*>""", RegexOption.IGNORE_CASE)
-            for (match in sRegex.findAll(xmlStr)) {
+            for (match in sRegex.findAll(repScope)) {
                 val sTag = match.value
                 val rMatch = Regex("""r=["']?(\d+)["']?""", RegexOption.IGNORE_CASE).find(sTag)
                 val r = rMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
@@ -534,7 +559,7 @@ internal fun TrackDownloadManager.parseTidalDashManifest(baseUrl: String): Parse
         }
         if (count <= 0) {
             val durationMatch = Regex("""mediaPresentationDuration=["']PT(?:(\d+)H)?(?:(\d+)M)?(?:([\d.]+)S)?["']""", RegexOption.IGNORE_CASE).find(xmlStr)
-            val segTemplateMatch = Regex("""<(?:SegmentTemplate|SegmentList)\b[^>]*>""", RegexOption.IGNORE_CASE).find(xmlStr)?.value
+            val segTemplateMatch = Regex("""<(?:SegmentTemplate|SegmentList)\b[^>]*>""", RegexOption.IGNORE_CASE).find(repScope)?.value
             val segDuration = segTemplateMatch?.let { Regex("""\bduration=["']([0-9.]+)["']""", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1)?.toDoubleOrNull() } ?: 1.0
             val timescale = segTemplateMatch?.let { Regex("""\btimescale=["']([0-9.]+)["']""", RegexOption.IGNORE_CASE).find(it)?.groupValues?.get(1)?.toDoubleOrNull() } ?: 1.0
             if (durationMatch != null) {
@@ -549,7 +574,8 @@ internal fun TrackDownloadManager.parseTidalDashManifest(baseUrl: String): Parse
             }
         }
         if (count <= 0) count = 50
-        val startNumberMatch = Regex("""startNumber=["'](\d+)["']""", RegexOption.IGNORE_CASE).find(xmlStr)
+        val startNumberMatch = Regex("""startNumber=["'](\d+)["']""", RegexOption.IGNORE_CASE).find(repScope)
+            ?: Regex("""startNumber=["'](\d+)["']""", RegexOption.IGNORE_CASE).find(xmlStr)
         val startNumber = startNumberMatch?.groupValues?.get(1)?.toIntOrNull() ?: 1
 
         ParsedDashManifest(
