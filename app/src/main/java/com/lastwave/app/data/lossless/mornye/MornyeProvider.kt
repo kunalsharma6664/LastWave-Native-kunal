@@ -6,6 +6,7 @@ import android.os.Looper
 import android.util.Base64
 import android.util.Log
 import android.widget.Toast
+import com.lastwave.app.data.addon.HybridMediaServer
 import com.lastwave.app.data.lossless.AddonTrackMatched
 import com.lastwave.app.data.lossless.LosslessAudioStream
 import com.lastwave.app.data.lossless.LosslessMusicApi
@@ -59,6 +60,7 @@ class MornyeProvider @Inject constructor(
     @ApplicationContext private val appContext: Context,
     okHttpClient: OkHttpClient,
     private val configSync: MornyeConfigSync,
+    private val hybridMediaServer: HybridMediaServer,
 ) {
     private val httpClient = okHttpClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -129,7 +131,7 @@ class MornyeProvider @Inject constructor(
             )
         }
 
-        val orderedProviders = (cfg.providerOrder + listOf("qobuz", "tidal"))
+        val orderedProviders = (cfg.providerOrder + listOf("qobuz", "tidal", "deezer"))
             .map { it.lowercase(Locale.ROOT) }
             .distinct()
 
@@ -174,6 +176,21 @@ class MornyeProvider @Inject constructor(
                         expectedDurationSec = durationSec,
                     )?.let { return@withContext it }
                 }
+
+                "deezer" -> {
+                    if (!MornyeConfigSync.isProviderEnabled(appContext, "deezer")) continue
+                    val dSession = getValidSession(cfg, "deezer") ?: continue
+                    anyAttempted = true
+                    val dTrack = findDeezerTrack(cfg, title, artist, expectedDurationSeconds) ?: continue
+                    currentCoroutineContext()[AddonTrackMatched]?.matched = true
+                    val durationSec = dTrack.durationSec.takeIf { it > 0 } ?: expectedDurationSeconds
+                    fetchDeezerStream(
+                        cfg = cfg,
+                        session = dSession,
+                        deezerId = dTrack.id,
+                        expectedDurationSec = durationSec,
+                    )?.let { return@withContext it }
+                }
             }
         }
 
@@ -196,13 +213,13 @@ class MornyeProvider @Inject constructor(
         val lines = mutableListOf<String>()
         val cfg = configSync.getConfig(forceRefresh = true)
         lines += "Track: \"$title\" - $artist (active=${hasAnyActiveProvider()})"
-        lines += "Remote config: enabled=${cfg.enabled}, base=${cfg.zarzBase}, order=${cfg.providerOrder.joinToString(",")}"
+        lines += "Remote config: enabled=${cfg.enabled}, ext=v${cfg.integrationVersion} (${cfg.integrationVersionCode}), base=${cfg.zarzBase}, order=${cfg.providerOrder.joinToString(",")}"
         if (!cfg.enabled) {
             lines += "STOP: Remote config has enabled=false"
             return@withContext lines.joinToString("\n")
         }
 
-        for (kind in MornyeConfigSync.ALL_PROVIDERS) {
+        for (kind in MornyeConfig.ALL_PROVIDERS) {
             val enabled = MornyeConfigSync.isProviderEnabled(appContext, kind)
             val saved = getSavedSession(appContext, kind)
             val expMs = saved?.let { parseIsoMs(it.expiresAt) } ?: 0L
@@ -214,12 +231,12 @@ class MornyeProvider @Inject constructor(
             }
 
             if (kind !in MornyeConfigSync.STREAM_SUPPORTED_PROVIDERS) {
-                lines += "\n[$kind] toggle=${if (enabled) "ON" else "OFF"}, session=$sessionLabel"
-                lines += "  Protocol not present in _laya_ref (only qobuz and tidal have search/ticket/dl specs)."
+                lines += "\n[mornye:$kind] toggle=${if (enabled) "ON" else "OFF"}, session=$sessionLabel"
+                lines += "  Verify/auth config only (Qobuz, Tidal & Deezer stream protocols supported)."
                 continue
             }
 
-            lines += "\n[$kind] toggle=${if (enabled) "ON" else "OFF"}, session=$sessionLabel"
+            lines += "\n[mornye:$kind] toggle=${if (enabled) "ON" else "OFF"}, session=$sessionLabel"
             val session = if (saved != null && !expired) getValidSession(cfg, kind) else null
             if (session == null) {
                 lines += "  Skipped stream lookup: Verify & grant $kind first."
@@ -243,7 +260,7 @@ class MornyeProvider @Inject constructor(
                             diag = lines,
                         )
                         if (stream != null) {
-                            lines += "  SUCCESS: ${stream.bitDepth}-bit/${stream.samplingRate}kHz -> ${stream.url.take(120)}"
+                            lines += "  SUCCESS (${stream.sourceName}): ${stream.bitDepth}-bit/${stream.samplingRate}kHz -> ${stream.url.take(120)}"
                         } else {
                             lines += "  FAILED: ${lastHttpError ?: "No stream URL in /dl/qbz response"}"
                         }
@@ -272,9 +289,30 @@ class MornyeProvider @Inject constructor(
                             } else {
                                 stream.url.take(120)
                             }
-                            lines += "  SUCCESS: ${stream.bitDepth}-bit/${stream.samplingRate}kHz (${stream.mimeType}) -> $summaryUrl"
+                            lines += "  SUCCESS (${stream.sourceName}): ${stream.bitDepth}-bit/${stream.samplingRate}kHz (${stream.mimeType}) -> $summaryUrl"
                         } else {
                             lines += "  FAILED: ${lastHttpError ?: "No stream URL/manifest in /dl/tid response"}"
+                        }
+                    }
+                }
+
+                "deezer" -> {
+                    val track = findDeezerTrack(cfg, title, artist, expectedDurationSeconds, lines)
+                    if (track == null) {
+                        lines += "  Search returned no matching playable Deezer track."
+                    } else {
+                        lines += "  Matched Deezer id=${track.id} dur=${track.durationSec}s"
+                        val stream = fetchDeezerStream(
+                            cfg = cfg,
+                            session = session,
+                            deezerId = track.id,
+                            expectedDurationSec = track.durationSec.takeIf { it > 0 } ?: expectedDurationSeconds,
+                            diag = lines,
+                        )
+                        if (stream != null) {
+                            lines += "  SUCCESS (${stream.sourceName}): ${stream.bitDepth}-bit/${stream.samplingRate}kHz -> ${stream.url.take(120)}"
+                        } else {
+                            lines += "  FAILED: ${lastHttpError ?: "No FLAC stream returned from /dl/dzr"}"
                         }
                     }
                 }
@@ -313,8 +351,18 @@ class MornyeProvider @Inject constructor(
                     }
                 }
             }
+            val dJob = async {
+                runCatching {
+                    if (MornyeConfigSync.isProviderEnabled(appContext, "deezer") &&
+                        getSavedSession(appContext, "deezer") != null
+                    ) {
+                        findDeezerTrack(cfg, title, artist, expectedDurationSeconds)
+                    }
+                }
+            }
             qJob.await()
             tJob.await()
+            dJob.await()
         }
     }
 
@@ -604,7 +652,7 @@ class MornyeProvider @Inject constructor(
                 formatId = formatId,
                 trackId = qobuzId.toLongOrNull() ?: 0L,
                 durationSeconds = durationSec,
-                sourceName = "Mornye Qobuz",
+                sourceName = "Mornye (Qobuz)",
             )
         }
         return null
@@ -815,7 +863,7 @@ class MornyeProvider @Inject constructor(
                         formatId = mFormatId,
                         trackId = tidalId.toLongOrNull() ?: 0L,
                         durationSeconds = durationSec,
-                        sourceName = "Mornye Tidal",
+                        sourceName = "Mornye (Tidal)",
                     )
                 }
                 val bts = runCatching { JSONObject(decoded) }.getOrNull()
@@ -840,7 +888,7 @@ class MornyeProvider @Inject constructor(
                         formatId = formatId,
                         trackId = tidalId.toLongOrNull() ?: 0L,
                         durationSeconds = durationSec,
-                        sourceName = "Mornye Tidal",
+                        sourceName = "Mornye (Tidal)",
                     )
                 }
             }
@@ -862,11 +910,171 @@ class MornyeProvider @Inject constructor(
                     formatId = formatId,
                     trackId = tidalId.toLongOrNull() ?: 0L,
                     durationSeconds = durationSec,
-                    sourceName = "Mornye Tidal",
+                    sourceName = "Mornye (Tidal)",
                 )
             }
         }
         return null
+    }
+
+    // ── Deezer Search & Stream (via mornye-download-integration /dl/dzr) ────
+
+    private suspend fun findDeezerTrack(
+        cfg: MornyeConfig,
+        title: String,
+        artist: String,
+        expectedDurationSeconds: Int?,
+        diag: MutableList<String>? = null,
+    ): TrackCandidate? {
+        val cacheKey = "d|${matchingFold(title)}|${matchingFold(artist)}|${expectedDurationSeconds ?: 0}"
+        if (diag == null) {
+            synchronized(trackIdCache) { trackIdCache[cacheKey] }?.let { return it }
+        }
+
+        val queries = matchingQueries(title, artist)
+        for (q in queries) {
+            val url = "${cfg.deezerApi.trimEnd('/')}/search/track?q=${enc(q)}&limit=15"
+            val resp = executeHttp("GET", url, null, mapOf("User-Agent" to cfg.userAgent))
+            diag?.add("  GET deezer search ($q) -> HTTP ${resp?.code ?: "err"}")
+            val items = resp?.json?.optJSONArray("data") ?: continue
+            for (i in 0 until items.length()) {
+                val item = items.optJSONObject(i) ?: continue
+                if (!item.optBoolean("readable", true)) continue
+                val id = item.optStr("id")
+                if (id.isBlank()) continue
+                val rawTitle = item.optStr("title")
+                val itemArtist = item.optJSONObject("artist")?.optStr("name").orEmpty()
+                val durSec = item.optInt("duration", 0)
+                if (!matchesTrack(
+                        foundRawTitle = rawTitle,
+                        foundVersionedTitle = rawTitle,
+                        foundArtist = itemArtist,
+                        foundAlbumArtist = itemArtist,
+                        foundPerformers = null,
+                        foundDurationSec = durSec,
+                        expectedTitle = title,
+                        expectedArtist = artist,
+                        expectedDurationSec = expectedDurationSeconds,
+                    )
+                ) continue
+                val cand = TrackCandidate(id = id, hires = false, maxBits = 16, durationSec = durSec)
+                synchronized(trackIdCache) { trackIdCache[cacheKey] = cand }
+                return cand
+            }
+        }
+        return null
+    }
+
+    private suspend fun fetchDeezerStream(
+        cfg: MornyeConfig,
+        session: MornyeSession,
+        deezerId: String,
+        expectedDurationSec: Int?,
+        diag: MutableList<String>? = null,
+    ): LosslessAudioStream? {
+        val trackUrl = "https://www.deezer.com/track/$deezerId"
+        val ticketId = mintTicket(cfg, "deezer", session, "dzr", trackUrl, diag = diag) ?: return null
+        val payload = JSONObject()
+            .put("id", deezerId)
+            .put("type", "track")
+            .put("platform", "deezer")
+            .put("url", trackUrl)
+        val o = signedJson(
+            cfg = cfg,
+            kind = "deezer",
+            session = session,
+            method = "POST",
+            path = "/dl/dzr",
+            payload = payload,
+            extraHeaders = mapOf("X-Zarz-Ticket" to ticketId),
+            diag = diag,
+        ) ?: return null
+
+        if (!o.optBoolean("success", false)) {
+            val err = o.optStr("error").ifBlank { "rejected" }
+            lastHttpError = "Mornye deezer error: $err"
+            diag?.add("  /dl/dzr rejected: $err")
+            return null
+        }
+
+        val expectedMs = expectedDurationSec?.takeIf { it > 0 }?.times(1000L)
+        if (isPreview(o, expectedMs)) {
+            diag?.add("  /dl/dzr returned preview sample; skipping")
+            return null
+        }
+
+        val format = o.optStr("deezer_format").lowercase(Locale.ROOT)
+        if (format.isNotBlank() && format != "flac") {
+            diag?.add("  /dl/dzr returned non-FLAC format ($format); skipping")
+            return null
+        }
+
+        fun isTruthy(key: String): Boolean {
+            val raw = o.opt(key)?.toString()?.trim()?.lowercase(Locale.ROOT) ?: return false
+            return raw == "true" || raw == "1"
+        }
+        fun isFalsy(key: String): Boolean {
+            val raw = o.opt(key)?.toString()?.trim()?.lowercase(Locale.ROOT) ?: return false
+            return raw == "false" || raw == "0"
+        }
+
+        val encrypted = isTruthy("requires_client_decryption") ||
+            isTruthy("deezer_encrypted") ||
+            isFalsy("direct_downloadable")
+        if (!encrypted && !isTruthy("direct_downloadable") && !isFalsy("requires_client_decryption")) {
+            diag?.add("  /dl/dzr returned ambiguous encryption flags; skipping")
+            return null
+        }
+
+        val cdnUrl = if (!encrypted && isTruthy("direct_downloadable")) {
+            o.optStr("direct_download_url").ifBlank { o.optStr("download_url") }
+        } else {
+            o.optStr("download_url").ifBlank { o.optStr("direct_download_url") }
+        }
+        if (!cdnUrl.startsWith("https://", ignoreCase = true)) {
+            diag?.add("  /dl/dzr missing https URL; skipping")
+            return null
+        }
+
+        val finalUrl = if (encrypted) {
+            val mediaId = deezerMediaId(o, cdnUrl, deezerId)
+            val key = deriveDeezerBlowfishKey(mediaId)
+            hybridMediaServer.deezerUrlFor(cdnUrl, key, "dzr_$deezerId") ?: run {
+                diag?.add("  /dl/dzr loopback decryption proxy failed")
+                return null
+            }
+        } else {
+            cdnUrl
+        }
+
+        val durationSec = o.optInt("duration", expectedDurationSec ?: 0)
+        Log.i(TAG, "Mornye Deezer resolved id=$deezerId (encrypted=$encrypted)")
+        return LosslessAudioStream(
+            url = finalUrl,
+            mimeType = "audio/flac",
+            bitDepth = 16,
+            samplingRate = 44.1,
+            formatId = LosslessMusicApi.QUALITY_CD_LOSSLESS,
+            trackId = deezerId.toLongOrNull() ?: 0L,
+            durationSeconds = durationSec,
+            sourceName = "Mornye (Deezer)",
+        )
+    }
+
+    private fun deezerMediaId(descriptor: JSONObject, url: String, fallback: String): String {
+        val stated = descriptor.optStr("deezer_track_id")
+        if (stated.matches(Regex("""^[1-9]\d*$"""))) return stated
+        val match = Regex("""/media/(?:\d+/){1,6}(\d{3,})/[0-9a-f]{16,}\.[a-z0-9]+(?:[?#]|$)""", RegexOption.IGNORE_CASE)
+            .find(url)
+        return match?.groupValues?.get(1) ?: fallback
+    }
+
+    private fun deriveDeezerBlowfishKey(mediaId: String): ByteArray {
+        val digest = md5Hex(mediaId)
+        val secret = "g4el58wc0zvf9na1"
+        return ByteArray(16) { i ->
+            (digest[i].code xor digest[i + 16].code xor secret[i].code).toByte()
+        }
     }
 
     // ── Matching & HTTP Helpers ──────────────────────────────────────────────
@@ -1055,6 +1263,11 @@ class MornyeProvider @Inject constructor(
 
         fun sha256Hex(input: String): String =
             MessageDigest.getInstance("SHA-256")
+                .digest(input.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+
+        fun md5Hex(input: String): String =
+            MessageDigest.getInstance("MD5")
                 .digest(input.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it) }
 

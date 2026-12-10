@@ -7,6 +7,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.CacheControl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -16,11 +18,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.inject.Inject
 import javax.inject.Singleton
 
+data class MornyeAddonUpdateResult(
+    val success: Boolean,
+    val version: String,
+    val versionCode: Int,
+    val updatedAtMs: Long,
+    val summary: String,
+)
+
 data class MornyeConfig(
     val zarzBase: String = "https://api.zarz.moe/v2",
     val healthUrl: String = "https://api.zarz.moe/v1/health",
-    val qobuzApp: String = "qobuz-web@1.2.28",
-    val tidalApp: String = "tidal-web@1.2.18",
+    // Signed-session protocol identities from mornye-download-integration UPSTREAM.md / core.js.
+    val qobuzApp: String = "qobuz-web@1.2.21",
+    val tidalApp: String = "tidal-web@1.2.5",
     val appleApp: String = "apple-music@1.5.8",
     val amazonApp: String = "amazon@2.3.21",
     val deezerApp: String = "deezer@1.3.5",
@@ -33,13 +44,17 @@ data class MornyeConfig(
     val callback: String = "mornye://session-grant",
     val tidalToken: String = "49YxDN9a2aFV6RTG",
     val tidalApi: String = "https://tidal.com/v1",
-    val qobuzId: String = "735532640",
+    val qobuzId: String = "712109809",
     val qobuzMetadataId: String = "798273057",
     val qobuzSecret: String = "589be88e4538daea11f509d29e4a23b1",
     val qobuzApi: String = "https://www.qobuz.com/api.json/0.2",
+    val deezerApi: String = "https://api.deezer.com",
     val userAgent: String = DEFAULT_USER_AGENT,
     val enabled: Boolean = true,
     val providerOrder: List<String> = ALL_PROVIDERS,
+    val integrationVersion: String = "2.0.6",
+    val integrationVersionCode: Int = 30,
+    val lastUpdatedMs: Long = 0L,
 ) {
     fun appVersionOf(kind: String): String = when (kind.lowercase()) {
         "qobuz" -> qobuzApp
@@ -72,14 +87,18 @@ data class MornyeConfig(
         .put("qobuzMetadataId", qobuzMetadataId)
         .put("qobuzSecret", qobuzSecret)
         .put("qobuzApi", qobuzApi)
+        .put("deezerApi", deezerApi)
         .put("userAgent", userAgent)
         .put("enabled", enabled)
         .put("providerOrder", JSONArray(providerOrder))
+        .put("integrationVersion", integrationVersion)
+        .put("integrationVersionCode", integrationVersionCode)
+        .put("lastUpdatedMs", lastUpdatedMs)
         .toString()
 
     companion object {
         const val DEFAULT_USER_AGENT = "Mornye/5.5.1"
-        val ALL_PROVIDERS = listOf("qobuz", "tidal", "apple", "amazon", "deezer", "resonance")
+        val ALL_PROVIDERS = listOf("qobuz", "tidal", "deezer", "apple", "amazon", "resonance")
 
         fun fromJson(raw: String?): MornyeConfig {
             if (raw.isNullOrBlank()) return MornyeConfig()
@@ -110,9 +129,13 @@ data class MornyeConfig(
                     qobuzMetadataId = o.optString("qobuzMetadataId", d.qobuzMetadataId).ifBlank { d.qobuzMetadataId },
                     qobuzSecret = o.optString("qobuzSecret", d.qobuzSecret).ifBlank { d.qobuzSecret },
                     qobuzApi = o.optString("qobuzApi", d.qobuzApi).ifBlank { d.qobuzApi },
+                    deezerApi = o.optString("deezerApi", d.deezerApi).ifBlank { d.deezerApi },
                     userAgent = validUa,
                     enabled = o.optBoolean("enabled", d.enabled),
                     providerOrder = ALL_PROVIDERS,
+                    integrationVersion = o.optString("integrationVersion", d.integrationVersion).ifBlank { d.integrationVersion },
+                    integrationVersionCode = o.optInt("integrationVersionCode", d.integrationVersionCode),
+                    lastUpdatedMs = o.optLong("lastUpdatedMs", d.lastUpdatedMs),
                 )
             }.getOrDefault(d)
         }
@@ -128,15 +151,15 @@ class MornyeConfigSync @Inject constructor(
     private val syncing = AtomicBoolean(false)
 
     private val syncClient = okHttpClient.newBuilder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
-        .callTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
     @Volatile
     private var memoryConfig: MornyeConfig? = null
 
-    /** Zero-wait: always returns cached defaults immediately and refreshes in the background. */
+    /** Zero-wait: always returns cached defaults immediately and refreshes in the background if due. */
     fun getConfig(forceRefresh: Boolean = false): MornyeConfig {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val cached = memoryConfig ?: MornyeConfig.fromJson(prefs.getString(KEY_CONFIG_JSON, null)).also {
@@ -149,7 +172,7 @@ class MornyeConfigSync @Inject constructor(
             if (syncing.compareAndSet(false, true)) {
                 bgScope.launch {
                     try {
-                        refreshInBackground(cached)
+                        performSync(cached)
                     } finally {
                         syncing.set(false)
                     }
@@ -159,49 +182,115 @@ class MornyeConfigSync @Inject constructor(
         return cached
     }
 
-    private fun refreshInBackground(base: MornyeConfig) {
+    /** Explicitly fetches latest manifest, endpoints & versions from mornye-download-integration & Mornye registry. */
+    suspend fun updateAddonsNow(): MornyeAddonUpdateResult = withContext(Dispatchers.IO) {
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val base = memoryConfig ?: MornyeConfig.fromJson(prefs.getString(KEY_CONFIG_JSON, null))
+        performSync(base)
+    }
+
+    private fun performSync(base: MornyeConfig): MornyeAddonUpdateResult {
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         var updated = base
-        var syncedAny = false
+        var syncedCount = 0
+        val notes = mutableListOf<String>()
 
-        // 1. Pull latest extension versions from official Mornye-Extension registry.json
-        fetchText(MORNYE_REGISTRY_JSON)?.let { raw ->
-            updated = parseRegistryJson(raw, updated)
-            syncedAny = true
-            Log.i(TAG, "Synced Mornye-Extension registry: qobuz=${updated.qobuzApp}, tidal=${updated.tidalApp}")
+        // 1. Codeberg mornye-download-integration manifest.json (version + versionCode)
+        fetchFirstText(CODEBERG_MANIFEST_URLS)?.let { raw ->
+            parseIntegrationManifest(raw, updated)?.let { next ->
+                updated = next
+                syncedCount++
+                notes += "manifest v${next.integrationVersion} (${next.integrationVersionCode})"
+            }
         }
 
-        // 2. Pull latest Mornye/{version} User-Agent from GitHub releases
+        // 2. Codeberg mornye-download-integration src/core.js (live CFG endpoints & signed identities)
+        fetchFirstText(CODEBERG_CORE_JS_URLS)?.let { js ->
+            parseCoreJsConfig(js, updated)?.let { next ->
+                updated = next
+                syncedCount++
+                notes += "core.js endpoints"
+            }
+        }
+
+        // 3. Official Mornye-Extension registry (non-overwriting for protocol-pinned identities)
+        fetchText(MORNYE_REGISTRY_JSON)?.let { raw ->
+            updated = parseRegistryJson(raw, updated)
+            syncedCount++
+            notes += "registry"
+        }
+
+        // 4. Latest Mornye release User-Agent
         fetchLatestMornyeUserAgent()?.let { ua ->
             updated = updated.copy(userAgent = ua)
-            syncedAny = true
-            Log.i(TAG, "Synced Mornye User-Agent: $ua")
+            syncedCount++
+            notes += ua
         }
 
         val now = System.currentTimeMillis()
-        if (syncedAny) {
+        return if (syncedCount > 0) {
+            updated = updated.copy(lastUpdatedMs = now)
             memoryConfig = updated
             prefs.edit()
                 .putString(KEY_CONFIG_JSON, updated.toJson())
                 .putLong(KEY_LAST_SYNC_MS, now)
                 .apply()
+            Log.i(TAG, "Mornye add-on sync OK: ${notes.joinToString(", ")}")
+            MornyeAddonUpdateResult(
+                success = true,
+                version = updated.integrationVersion,
+                versionCode = updated.integrationVersionCode,
+                updatedAtMs = now,
+                summary = "Updated (${notes.joinToString(", ")})",
+            )
         } else {
             prefs.edit().putLong(KEY_LAST_SYNC_MS, now - SYNC_TTL_MS + 600_000L).apply()
+            MornyeAddonUpdateResult(
+                success = false,
+                version = updated.integrationVersion,
+                versionCode = updated.integrationVersionCode,
+                updatedAtMs = updated.lastUpdatedMs,
+                summary = "Could not reach Codeberg / GitHub manifests; using v${updated.integrationVersion}",
+            )
         }
     }
 
-    private fun parseRegistryJson(raw: String, base: MornyeConfig): MornyeConfig = runCatching {
-        val trimmed = raw.trim()
-        val arr = if (trimmed.startsWith("[")) {
-            JSONArray(trimmed)
-        } else {
-            JSONObject(trimmed).optJSONArray("extensions") ?: return base
-        }
-        var q = base.qobuzApp
-        var t = base.tidalApp
+    private fun parseIntegrationManifest(raw: String, base: MornyeConfig): MornyeConfig? = runCatching {
+        val o = JSONObject(raw.trim())
+        val ver = o.optString("version", "").trim().ifBlank { base.integrationVersion }
+        val code = o.optInt("versionCode", base.integrationVersionCode)
+        base.copy(integrationVersion = ver, integrationVersionCode = code)
+    }.getOrNull()
+
+    private fun parseCoreJsConfig(js: String, base: MornyeConfig): MornyeConfig? = runCatching {
+        val cfgMatch = Regex("""var\s+CFG\s*=\s*\{([\s\S]*?)\};""").find(js)?.groupValues?.get(1) ?: return null
+        fun pick(field: String): String? = Regex("""\b${Regex.escape(field)}\s*:\s*['"]([^'"]+)['"]""")
+            .find(cfgMatch)?.groupValues?.get(1)?.trim()?.takeIf { it.isNotBlank() }
+
+        base.copy(
+            zarzBase = pick("zarz") ?: base.zarzBase,
+            tidalApp = pick("tidalApp") ?: base.tidalApp,
+            qobuzApp = pick("qobuzApp") ?: base.qobuzApp,
+            deezerApp = pick("deezerApp") ?: base.deezerApp,
+            platform = pick("platform") ?: base.platform,
+            scheme = pick("scheme") ?: base.scheme,
+            prefix = pick("prefix") ?: base.prefix,
+            tidalToken = pick("tidalToken") ?: base.tidalToken,
+            tidalApi = pick("tidalApi") ?: base.tidalApi,
+            qobuzId = pick("qobuzId") ?: base.qobuzId,
+            qobuzMetadataId = pick("qobuzMetadataId") ?: base.qobuzMetadataId,
+            qobuzSecret = pick("qobuzSecret") ?: base.qobuzSecret,
+            qobuzApi = pick("qobuzApi") ?: base.qobuzApi,
+        )
+    }.getOrNull()
+
+    private fun parseRegistryJson(raw: String, base: MornyeConfig): MornyeConfig {
+        val arr = runCatching {
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONObject(trimmed).optJSONArray("extensions")
+        }.getOrNull() ?: return base
         var ap = base.appleApp
         var am = base.amazonApp
-        var dz = base.deezerApp
         var rs = base.resonanceApp
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
@@ -209,29 +298,21 @@ class MornyeConfigSync @Inject constructor(
             val ver = item.optString("version", "").trim()
             if (id.isBlank() || ver.isBlank()) continue
             when (id) {
-                "qobuz-web" -> q = "$id@$ver"
-                "tidal-web" -> t = "$id@$ver"
+                // Keep qobuz-web/tidal-web/deezer signed protocol identities intact (UPSTREAM.md); update unpinned ids.
                 "apple-music" -> ap = "$id@$ver"
                 "amazon" -> am = "$id@$ver"
-                "deezer" -> dz = "$id@$ver"
                 "resonance" -> rs = "$id@$ver"
             }
         }
-        base.copy(
-            qobuzApp = q,
-            tidalApp = t,
-            appleApp = ap,
-            amazonApp = am,
-            deezerApp = dz,
-            resonanceApp = rs,
-        )
-    }.getOrDefault(base)
+        return base.copy(appleApp = ap, amazonApp = am, resonanceApp = rs)
+    }
 
     private fun fetchLatestMornyeUserAgent(): String? = runCatching {
         val req = Request.Builder()
             .url(MORNYE_LATEST_RELEASE_API)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", MornyeConfig.DEFAULT_USER_AGENT)
+            .cacheControl(CacheControl.FORCE_NETWORK)
             .get()
             .build()
         syncClient.newCall(req).execute().use { resp ->
@@ -242,8 +323,20 @@ class MornyeConfigSync @Inject constructor(
         }
     }.getOrNull()
 
+    private fun fetchFirstText(urls: List<String>): String? {
+        for (url in urls) {
+            fetchText(url)?.let { return it }
+        }
+        return null
+    }
+
     private fun fetchText(url: String): String? = runCatching {
-        val req = Request.Builder().url(url).get().build()
+        val req = Request.Builder()
+            .url(url)
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("User-Agent", MornyeConfig.DEFAULT_USER_AGENT)
+            .get()
+            .build()
         syncClient.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return@use null
             resp.body?.string()?.takeIf { it.isNotBlank() }
@@ -258,12 +351,20 @@ class MornyeConfigSync @Inject constructor(
         private const val SYNC_TTL_MS = 12L * 60L * 60L * 1000L
         private const val MIN_FORCE_INTERVAL_MS = 60_000L
 
+        val CODEBERG_MANIFEST_URLS = listOf(
+            "https://codeberg.org/kotazi-dev/mornye-download-integration/raw/branch/main/manifest.json",
+            "https://codeberg.org/kotazi-dev/mornye-download-integration/raw/main/manifest.json",
+        )
+        val CODEBERG_CORE_JS_URLS = listOf(
+            "https://codeberg.org/kotazi-dev/mornye-download-integration/raw/branch/main/src/core.js",
+            "https://codeberg.org/kotazi-dev/mornye-download-integration/raw/main/src/core.js",
+        )
         const val MORNYE_REGISTRY_JSON =
             "https://raw.githubusercontent.com/mornyeapp/Mornye-Extension/main/registry.json"
         const val MORNYE_LATEST_RELEASE_API =
             "https://api.github.com/repos/mornyeapp/Mornye/releases/latest"
 
-        val STREAM_SUPPORTED_PROVIDERS = setOf("qobuz", "tidal")
+        val STREAM_SUPPORTED_PROVIDERS = setOf("qobuz", "tidal", "deezer")
 
         fun isStreamSupported(kind: String): Boolean =
             kind.lowercase() in STREAM_SUPPORTED_PROVIDERS

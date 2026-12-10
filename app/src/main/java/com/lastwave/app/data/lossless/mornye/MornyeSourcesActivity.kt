@@ -2,6 +2,9 @@ package com.lastwave.app.data.lossless.mornye
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
@@ -25,6 +28,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import com.lastwave.app.data.lossless.LosslessMusicApi
+import com.lastwave.app.data.lossless.rezenonance.ReZenOnanceProvider
 import dagger.hilt.EntryPoint
 import dagger.hilt.InstallIn
 import dagger.hilt.android.EntryPointAccessors
@@ -51,6 +55,7 @@ class MornyeSourcesActivity : Activity() {
     internal interface MornyeActivityEntryPoint {
         fun mornyeConfigSync(): MornyeConfigSync
         fun mornyeProvider(): MornyeProvider
+        fun rezenOnanceProvider(): ReZenOnanceProvider
         fun losslessMusicApi(): LosslessMusicApi
     }
 
@@ -59,10 +64,10 @@ class MornyeSourcesActivity : Activity() {
     private val providers = listOf(
         ProviderMeta("qobuz", "Qobuz", "Hi-Res 24-bit & CD FLAC"),
         ProviderMeta("tidal", "Tidal", "Hi-Res & CD FLAC (DASH / BTS)"),
-        ProviderMeta("apple", "Apple Music", "Verify only · stream protocol not in Laya"),
-        ProviderMeta("amazon", "Amazon Music", "Verify only · stream protocol not in Laya"),
-        ProviderMeta("deezer", "Deezer", "Verify only · stream protocol not in Laya"),
-        ProviderMeta("resonance", "Resonance", "Verify only · stream protocol not in Laya"),
+        ProviderMeta("deezer", "Deezer", "CD 16-bit FLAC (via Zarz)"),
+        ProviderMeta("apple", "Apple Music", "Verify only · stream protocol not in local refs"),
+        ProviderMeta("amazon", "Amazon Music", "Verify only · stream protocol not in local refs"),
+        ProviderMeta("resonance", "Resonance", "Verify only · stream protocol not in local refs"),
     )
 
     private val httpClient = OkHttpClient.Builder()
@@ -79,7 +84,10 @@ class MornyeSourcesActivity : Activity() {
     private lateinit var rootFrame: FrameLayout
     private lateinit var listContainer: LinearLayout
     private lateinit var statusBanner: TextView
+    private lateinit var addonInfoView: TextView
+    private lateinit var updateAddonsBtn: Button
     private lateinit var testTrackBtn: Button
+    private lateinit var copyLogBtn: Button
     private lateinit var diagnosticView: TextView
     private var webOverlay: LinearLayout? = null
     private var activeWebView: WebView? = null
@@ -100,7 +108,7 @@ class MornyeSourcesActivity : Activity() {
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, 0, 0, dp(8))
         }
         val backBtn = makePillButton("← Back", "#262630") { finish() }
         val titleView = TextView(this).apply {
@@ -112,17 +120,41 @@ class MornyeSourcesActivity : Activity() {
         }
         headerRow.addView(backBtn)
         headerRow.addView(titleView, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        testTrackBtn = makePillButton("Test Track", "#10B981") { runStarboyDiagnostic() }
-        headerRow.addView(testTrackBtn)
         mainCol.addView(headerRow)
+
+        // Action row: Update Add-ons + Test Track + Copy Log
+        val actionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        updateAddonsBtn = makePillButton("Update Add-ons", "#2563EB") { runUpdateAddons() }
+        testTrackBtn = makePillButton("Test Track", "#10B981") { runStarboyDiagnostic() }
+        copyLogBtn = makePillButton("Copy Log", "#374151") { copyDiagnosticLog() }.apply {
+            visibility = View.GONE
+        }
+        actionRow.addView(updateAddonsBtn)
+        actionRow.addView(space(dp(8)))
+        actionRow.addView(testTrackBtn)
+        actionRow.addView(space(dp(8)))
+        actionRow.addView(copyLogBtn)
+        mainCol.addView(actionRow)
 
         statusBanner = TextView(this).apply {
             text = "Toggle the sources you want and tap Verify one by one."
             setTextColor(Color.parseColor("#B0B3C2"))
             textSize = 13f
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, 0, 0, dp(4))
         }
         mainCol.addView(statusBanner)
+
+        addonInfoView = TextView(this).apply {
+            setTextColor(Color.parseColor("#8E92A4"))
+            textSize = 12f
+            setPadding(0, 0, 0, dp(10))
+        }
+        mainCol.addView(addonInfoView)
+        updateAddonInfoLine(MornyeConfigSync.loadCached(applicationContext))
 
         diagnosticView = TextView(this).apply {
             visibility = View.GONE
@@ -162,9 +194,47 @@ class MornyeSourcesActivity : Activity() {
         renderCards()
 
         uiScope.launch {
-            runCatching { entryPoint.mornyeConfigSync().getConfig(forceRefresh = true) }
+            val cfg = runCatching { entryPoint.mornyeConfigSync().getConfig(forceRefresh = false) }
+                .getOrDefault(MornyeConfigSync.loadCached(applicationContext))
+            updateAddonInfoLine(cfg)
             renderCards()
         }
+    }
+
+    private fun updateAddonInfoLine(cfg: MornyeConfig) {
+        val stamp = if (cfg.lastUpdatedMs > 0L) {
+            SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(cfg.lastUpdatedMs))
+        } else {
+            "built-in"
+        }
+        addonInfoView.text = "Integration v${cfg.integrationVersion} (${cfg.integrationVersionCode}) · Last updated: $stamp"
+    }
+
+    private fun runUpdateAddons() {
+        updateAddonsBtn.isEnabled = false
+        setBanner("Updating Mornye integration manifest & endpoints from Codeberg...")
+        uiScope.launch {
+            try {
+                val res = entryPoint.mornyeConfigSync().updateAddonsNow()
+                val cfg = MornyeConfigSync.loadCached(applicationContext)
+                updateAddonInfoLine(cfg)
+                renderCards()
+                setBanner(res.summary)
+                Toast.makeText(applicationContext, res.summary, Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                setBanner("Update failed: ${e.message}")
+            } finally {
+                updateAddonsBtn.isEnabled = true
+            }
+        }
+    }
+
+    private fun copyDiagnosticLog() {
+        val text = diagnosticView.text?.toString().orEmpty()
+        if (text.isBlank()) return
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("Lossless Diagnostic Log", text))
+        Toast.makeText(applicationContext, "Copied diagnostic log", Toast.LENGTH_SHORT).show()
     }
 
     private fun renderCards() {
@@ -315,12 +385,18 @@ class MornyeSourcesActivity : Activity() {
 
     private fun runStarboyDiagnostic() {
         testTrackBtn.isEnabled = false
-        setBanner("Resolving \"Starboy\" by \"The Weeknd\" across Mornye...")
+        setBanner("Resolving \"Starboy\" by \"The Weeknd\" across Mornye & ReZenOnance...")
         diagnosticView.visibility = View.VISIBLE
+        copyLogBtn.visibility = View.VISIBLE
         diagnosticView.text = "Running diagnostic for \"Starboy\" - \"The Weeknd\"..."
         uiScope.launch {
             try {
-                val trace = entryPoint.mornyeProvider().resolveStreamDiagnostic(
+                val mornyeTrace = entryPoint.mornyeProvider().resolveStreamDiagnostic(
+                    title = "Starboy",
+                    artist = "The Weeknd",
+                    expectedDurationSeconds = 230,
+                )
+                val rezenTrace = entryPoint.rezenOnanceProvider().resolveStreamDiagnostic(
                     title = "Starboy",
                     artist = "The Weeknd",
                     expectedDurationSeconds = 230,
@@ -342,9 +418,10 @@ class MornyeSourcesActivity : Activity() {
                         "  url=$urlSummary"
                 } else {
                     "\n[LosslessMusicApi.resolveStream]\n  returned null (coolingDown=${entryPoint.losslessMusicApi().isCoolingDown}, " +
-                        "hasActiveMornye=${entryPoint.losslessMusicApi().hasActiveMornyeSources()})"
+                        "hasActiveMornye=${entryPoint.losslessMusicApi().hasActiveMornyeSources()}, " +
+                        "hasActiveReZenOnance=${entryPoint.losslessMusicApi().hasActiveRezenOnance()})"
                 }
-                diagnosticView.text = "$trace\n$apiSummary"
+                diagnosticView.text = "$mornyeTrace\n$rezenTrace\n$apiSummary"
                 setBanner(
                     if (apiStream != null) {
                         "Starboy resolved via ${apiStream.sourceName ?: "Lossless"} (${apiStream.bitDepth}-bit/${apiStream.samplingRate}kHz)!"
