@@ -1,8 +1,6 @@
 package com.lastwave.app.data.lossless.mornye
 
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
@@ -52,18 +50,12 @@ private data class TrackCandidate(
     val maxBits: Int = 0,
 )
 
-private data class SessionAttempt(
-    val session: MornyeSession?,
-    val openedBrowser: Boolean,
-)
-
 @Singleton
 class MornyeProvider @Inject constructor(
     @ApplicationContext private val appContext: Context,
     okHttpClient: OkHttpClient,
     private val configSync: MornyeConfigSync,
 ) {
-    // Matches Laya's 30s broker timeout so slow ticket + download calls don't abort early
     private val httpClient = okHttpClient.newBuilder()
         .connectTimeout(8, TimeUnit.SECONDS)
         .readTimeout(25, TimeUnit.SECONDS)
@@ -80,12 +72,6 @@ class MornyeProvider @Inject constructor(
     @Volatile
     private var tidalTokenExpiresAtMs: Long = 0L
 
-    @Volatile
-    private var healthFetchedAtMs = 0L
-    @Volatile
-    private var healthMap: Map<String, Boolean> = emptyMap()
-    @Volatile
-    private var healthReached = false
     @Volatile
     private var lastHttpError: String? = null
     @Volatile
@@ -104,17 +90,19 @@ class MornyeProvider @Inject constructor(
         if (!cfg.enabled) return@withContext null
 
         lastHttpError = null
-        var authAllowed = allowInteractiveAuth
-        var anyConnected = false
+        var anyAttempted = false
 
         val wantsHiRes = preferredQuality == LosslessMusicApi.QUALITY_MAX_HI_RES ||
             preferredQuality == LosslessMusicApi.QUALITY_HI_RES_96
         val wantsLossy = preferredQuality == LosslessMusicApi.QUALITY_MP3_320 ||
             preferredQuality == LosslessMusicApi.QUALITY_DATA_SAVER
 
+        val qobuzEnabled = MornyeConfigSync.isProviderEnabled(appContext, "qobuz")
+        val tidalEnabled = MornyeConfigSync.isProviderEnabled(appContext, "tidal")
+
         if (wantsLossy) {
-            val tAttempt = ensureSession(cfg, "tidal", authAllowed)
-            val tidalSession = tAttempt.session ?: return@withContext null
+            if (!tidalEnabled) return@withContext null
+            val tidalSession = getValidSession(cfg, "tidal") ?: return@withContext null
             val ti = findTidalTrack(cfg, title, artist, expectedDurationSeconds) ?: return@withContext null
             val q = if (preferredQuality == LosslessMusicApi.QUALITY_DATA_SAVER) "LOW" else "HIGH"
             return@withContext fetchTidalStream(cfg, tidalSession, ti.id, listOf(q), expectedDurationSeconds)
@@ -122,13 +110,11 @@ class MornyeProvider @Inject constructor(
 
         val durationMs = expectedDurationSeconds?.takeIf { it > 0 }?.times(1000L)
 
-        // 1. Qobuz (Laya-style: signed catalogue first, hi-res-max automatically returns 24-bit or 16-bit FLAC)
-        if (isServiceUp(cfg, "qobuz")) {
-            val qAttempt = ensureSession(cfg, "qobuz", authAllowed)
-            if (qAttempt.openedBrowser) authAllowed = false
-            val qSession = qAttempt.session
+        // 1. Qobuz (only if toggled ON and verified in Mornye Sources)
+        if (qobuzEnabled) {
+            val qSession = getValidSession(cfg, "qobuz")
             if (qSession != null) {
-                anyConnected = true
+                anyAttempted = true
                 val qTrack = findQobuzTrack(cfg, qSession, title, artist, expectedDurationSeconds)
                 if (qTrack != null) {
                     val qualities = if (wantsHiRes) listOf("hi-res-max", "cd") else listOf("cd")
@@ -139,13 +125,11 @@ class MornyeProvider @Inject constructor(
             }
         }
 
-        // 2. Tidal fallback (OAuth2 client_credentials search + Zarz /dl/tid)
-        if (isServiceUp(cfg, "tidal")) {
-            val tAttempt = ensureSession(cfg, "tidal", authAllowed)
-            if (tAttempt.openedBrowser) authAllowed = false
-            val tSession = tAttempt.session
+        // 2. Tidal (only if toggled ON and verified in Mornye Sources)
+        if (tidalEnabled) {
+            val tSession = getValidSession(cfg, "tidal")
             if (tSession != null) {
-                anyConnected = true
+                anyAttempted = true
                 val tTrack = findTidalTrack(cfg, title, artist, expectedDurationSeconds)
                 if (tTrack != null) {
                     val tiers = if (wantsHiRes && tTrack.hires != false) {
@@ -160,8 +144,8 @@ class MornyeProvider @Inject constructor(
             }
         }
 
-        if (anyConnected) {
-            debugToast(lastHttpError ?: "Mornye: no match for '$title'")
+        if (anyAttempted && lastHttpError != null) {
+            debugToast(lastHttpError!!)
         }
         null
     }
@@ -179,15 +163,19 @@ class MornyeProvider @Inject constructor(
         coroutineScope {
             val qJob = async {
                 runCatching {
-                    val qSession = getSavedSession(appContext, "qobuz")
-                    if (qSession != null && isServiceUp(cfg, "qobuz")) {
-                        findQobuzTrack(cfg, qSession, title, artist, expectedDurationSeconds)
+                    if (MornyeConfigSync.isProviderEnabled(appContext, "qobuz")) {
+                        val qSession = getSavedSession(appContext, "qobuz")
+                        if (qSession != null) {
+                            findQobuzTrack(cfg, qSession, title, artist, expectedDurationSeconds)
+                        }
                     }
                 }
             }
             val tJob = async {
                 runCatching {
-                    if (getSavedSession(appContext, "tidal") != null && isServiceUp(cfg, "tidal")) {
+                    if (MornyeConfigSync.isProviderEnabled(appContext, "tidal") &&
+                        getSavedSession(appContext, "tidal") != null
+                    ) {
                         findTidalTrack(cfg, title, artist, expectedDurationSeconds)
                     }
                 }
@@ -207,24 +195,20 @@ class MornyeProvider @Inject constructor(
         }
     }
 
-    // ── Session Management & Bootstrap ───────────────────────────────────────
+    // ── Session Management (no mid-song browser popups) ──────────────────────
 
-    private suspend fun ensureSession(
-        cfg: MornyeConfig,
-        kind: String,
-        allowInteractiveAuth: Boolean,
-    ): SessionAttempt {
-        val existing = getSavedSession(appContext, kind)
-        if (existing != null) {
-            val expMs = parseIsoMs(existing.expiresAt)
-            if (expMs == 0L || expMs > System.currentTimeMillis()) {
-                if (expMs > 0L && expMs - System.currentTimeMillis() < cfg.refreshAheadMs) {
-                    refreshSessionIfPossible(cfg, kind, existing)
-                }
-                return SessionAttempt(getSavedSession(appContext, kind) ?: existing, openedBrowser = false)
-            }
+    private fun getValidSession(cfg: MornyeConfig, kind: String): MornyeSession? {
+        val existing = getSavedSession(appContext, kind) ?: return null
+        val expMs = parseIsoMs(existing.expiresAt)
+        val now = System.currentTimeMillis()
+        if (expMs > 0L && expMs <= now) {
+            clearSession(appContext, kind)
+            return null
         }
-        return tryBootstrap(cfg, kind, allowInteractiveAuth)
+        if (expMs > 0L && expMs - now < cfg.refreshAheadMs) {
+            refreshSessionIfPossible(cfg, kind, existing)
+        }
+        return getSavedSession(appContext, kind) ?: existing
     }
 
     private fun refreshSessionIfPossible(cfg: MornyeConfig, kind: String, session: MornyeSession) {
@@ -241,93 +225,7 @@ class MornyeProvider @Inject constructor(
         }
     }
 
-    private suspend fun tryBootstrap(
-        cfg: MornyeConfig,
-        kind: String,
-        allowInteractiveAuth: Boolean,
-    ): SessionAttempt {
-        val id = getOrCreateInstallId(appContext, kind)
-        val appVer = cfg.appVersionOf(kind)
-        val url = "${cfg.zarzBase}/bootstrap?app_version=${enc(appVer)}&install_id=${enc(id)}"
-        val resp = executeHttp("GET", url, null, mapOf("User-Agent" to cfg.userAgent))
-        val json = resp?.json ?: return SessionAttempt(null, openedBrowser = false)
-        if (resp.code !in 200..299) {
-            lastHttpError = "Mornye $kind bootstrap HTTP ${resp.code}"
-            configSync.getConfig(forceRefresh = true)
-            return SessionAttempt(null, openedBrowser = false)
-        }
-
-        if (saveSessionFromJson(appContext, kind, json, id, keepMissing = false)) {
-            return SessionAttempt(getSavedSession(appContext, kind), openedBrowser = false)
-        }
-
-        if (!allowInteractiveAuth) return SessionAttempt(null, openedBrowser = false)
-
-        val lastOpened = prefs.getLong("challenge_opened_at_$kind", 0L)
-        if (System.currentTimeMillis() - lastOpened < 90_000L) {
-            return SessionAttempt(null, openedBrowser = false)
-        }
-
-        var state = randomHex(16)
-        val given = json.optStr("auth_url").ifBlank { json.optStr("challenge_url") }
-        val ownState = Regex("""[?&]state=([^&#]+)""").find(given)?.groupValues?.getOrNull(1)
-        if (!ownState.isNullOrBlank() && given.startsWith("https://")) {
-            state = runCatching { java.net.URLDecoder.decode(ownState, "UTF-8") }.getOrDefault(ownState)
-        }
-        val callback = "${cfg.callback}?cb_version=v2grant&state=$state"
-        val challengeUrl = when {
-            given.startsWith("https://") -> {
-                if ("state=" in given) given else given + (if ('?' in given) "&" else "?") + "state=$state"
-            }
-            json.optStr("challenge_id").isNotBlank() -> {
-                "${cfg.zarzBase}/challenge?id=${enc(json.optStr("challenge_id"))}&cb=${enc(callback)}"
-            }
-            else -> return SessionAttempt(null, openedBrowser = false)
-        }
-
-        prefs.edit()
-            .putString("pending_state_$kind", state)
-            .putLong("pending_at_$kind", System.currentTimeMillis())
-            .putLong("challenge_opened_at_$kind", System.currentTimeMillis())
-            .apply()
-
-        Log.i(TAG, "Opening one-time Mornye verification for $kind")
-        val launched = runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(challengeUrl)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            appContext.startActivity(intent)
-            true
-        }.onFailure {
-            Log.w(TAG, "Unable to launch Mornye challenge browser: ${it.message}")
-        }.getOrDefault(false)
-        return SessionAttempt(null, openedBrowser = launched)
-    }
-
-    // ── Health & Signed Gateway Calls ────────────────────────────────────────
-
-    private fun isServiceUp(cfg: MornyeConfig, kind: String): Boolean {
-        val now = System.currentTimeMillis()
-        if (now - healthFetchedAtMs > 60_000L) {
-            val resp = executeHttp("GET", cfg.healthUrl, null, mapOf("User-Agent" to cfg.userAgent))
-            val services = resp?.json?.optJSONObject("services")
-            if (resp != null && resp.code in 200..299 && services != null) {
-                val map = mutableMapOf<String, Boolean>()
-                val keys = services.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    map[k] = services.optJSONObject(k)?.optBoolean("ok", false) == true
-                }
-                healthMap = map
-                healthReached = true
-            } else {
-                healthReached = false
-            }
-            healthFetchedAtMs = now
-        }
-        if (!healthReached) return true
-        return healthMap[kind] ?: true
-    }
+    // ── Signed Gateway Calls ─────────────────────────────────────────────────
 
     private suspend fun signedJson(
         cfg: MornyeConfig,
@@ -365,10 +263,9 @@ class MornyeProvider @Inject constructor(
             if ((resp.code == 401 && code == "SESSION_INVALID") ||
                 (resp.code == 428 && code == "VERIFY_REQUIRED")
             ) {
-                Log.w(TAG, "Mornye $kind session rejected (${resp.code} $code); syncing config and clearing session")
+                Log.w(TAG, "Mornye $kind session rejected (${resp.code} $code); clearing session")
                 clearSession(appContext, kind)
-                val refreshedCfg = configSync.getConfig(forceRefresh = true)
-                tryBootstrap(refreshedCfg, kind, allowInteractiveAuth = true)
+                configSync.getConfig(forceRefresh = true)
             } else {
                 Log.w(TAG, "Mornye $kind HTTP ${resp.code} on $cleanPath: ${resp.json?.optStr("error") ?: resp.text.take(120)}")
             }
@@ -392,7 +289,7 @@ class MornyeProvider @Inject constructor(
         return resp.optStr("ticket_id").ifBlank { resp.optStr("ticket") }.takeIf { it.isNotBlank() }
     }
 
-    // ── Qobuz Search & Stream (matches Laya's LosslessProvider.Qobuz) ────────
+    // ── Qobuz Search & Stream ────────────────────────────────────────────────
 
     private suspend fun findQobuzTrack(
         cfg: MornyeConfig,
@@ -407,12 +304,9 @@ class MornyeProvider @Inject constructor(
         val queries = matchingQueries(title, artist)
         for (q in queries) {
             val params = "query=${enc(q)}&limit=20&offset=0"
-
-            // 1. Signed Zarz Qobuz catalogue first (as Laya & qobuz-web do)
             val signedResp = signedJson(cfg, "qobuz", session, "GET", "/qbz/track/search?$params&app_id=${cfg.qobuzMetadataId}", null)
             var hit = pickQobuzHit(signedResp, title, artist, expectedDurationSeconds)
 
-            // 2. Fallback to Qobuz's public web widget API only if signed search returns nothing
             if (hit == null) {
                 val publicUrl = "${cfg.qobuzApi}/track/search?$params"
                 val pubResp = executeHttp(
@@ -523,7 +417,7 @@ class MornyeProvider @Inject constructor(
         return null
     }
 
-    // ── Tidal OAuth2 Search & Stream (matches Laya's LosslessProvider.Tidal) ─
+    // ── Tidal OAuth2 Search & Stream ─────────────────────────────────────────
 
     private suspend fun getTidalAccessToken(cfg: MornyeConfig, forceRefresh: Boolean = false): String? =
         tidalTokenMutex.withLock {
@@ -917,7 +811,6 @@ class MornyeProvider @Inject constructor(
             return 0L
         }
 
-        /** Matches Laya's ZarzSession.signedHeaders byte-for-byte (query string omitted in signing). */
         fun signHeaders(
             cfg: MornyeConfig,
             kind: String,
