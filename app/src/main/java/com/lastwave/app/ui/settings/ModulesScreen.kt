@@ -178,12 +178,20 @@ fun ModulesScreen(
             item {
                 Card(
                     onClick = {
-                        textContext.startActivity(
-                            android.content.Intent(
+                        runCatching {
+                            textContext.startActivity(
+                                android.content.Intent(
+                                    textContext,
+                                    com.lastwave.app.data.lossless.mornye.MornyeSourcesActivity::class.java,
+                                ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }.onFailure { e ->
+                            android.widget.Toast.makeText(
                                 textContext,
-                                com.lastwave.app.data.lossless.mornye.MornyeSourcesActivity::class.java,
-                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
+                                "${e.javaClass.simpleName}: ${e.message}",
+                                android.widget.Toast.LENGTH_LONG,
+                            ).show()
+                        }
                     },
                     shape = RoundedCornerShape(20.dp),
                     modifier = Modifier.fillMaxWidth(),
