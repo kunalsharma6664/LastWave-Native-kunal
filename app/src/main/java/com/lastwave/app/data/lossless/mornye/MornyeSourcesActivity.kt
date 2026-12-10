@@ -62,8 +62,8 @@ class MornyeSourcesActivity : Activity() {
         super.onCreate(savedInstanceState)
         rootFrame = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#121216"))
+            fitsSystemWindows = true
         }
-
         val mainCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(20), dp(16), dp(20))
