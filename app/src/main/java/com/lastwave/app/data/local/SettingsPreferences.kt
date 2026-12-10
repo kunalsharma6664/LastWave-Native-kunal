@@ -176,6 +176,25 @@ enum class HiResStart(val id: String, val title: String, val subtitle: String) {
     }
 }
 
+/** Built-in lossless source failover order between Mornye and ReZenOnance. */
+enum class LosslessSourcePriority(val id: String, val title: String, val subtitle: String) {
+    MORNYE_FIRST(
+        "mornye_first",
+        "Mornye first, then ReZenOnance",
+        "Query Mornye (Qobuz/Tidal/Deezer) first, fail over to ReZenOnance before YouTube",
+    ),
+    REZENONANCE_FIRST(
+        "rezenonance_first",
+        "ReZenOnance first, then Mornye",
+        "Query ReZenOnance upstreams first, fail over to Mornye before YouTube",
+    );
+
+    companion object {
+        fun fromId(id: String?): LosslessSourcePriority =
+            entries.firstOrNull { it.id == id } ?: MORNYE_FIRST
+    }
+}
+
 /** Output mode for 1-bit Direct Stream Digital (DSF / DFF) audio. */
 enum class DsdOutputMode(val id: String, val title: String, val subtitle: String) {
     NATIVE(
@@ -230,7 +249,15 @@ data class MiscSettings(
     /** When true, the player attempts to resolve and stream lossless / Hi-Res audio
      *  directly from lossless CDN when a high-confidence match exists. Falls back to YouTube Music. */
     val preferLosslessStreaming: Boolean = true,
+    /** Resolve & start directly from active lossless sources from track start (0:00), falling back to YouTube on miss/timeout. */
+    val directLosslessPlayback: Boolean = true,
+    /** Seamlessly swap from a lower tier (e.g., YouTube Opus fallback) to FLAC/Hi-Res at exact playback position when ready. */
+    val autoUpgradeQualityMidStream: Boolean = true,
     val hiResStart: HiResStart = HiResStart.DIRECT,
+    /** Built-in native ReZenOnance lossless provider ON/OFF toggle. */
+    val rezenOnanceEnabled: Boolean = true,
+    /** Failover priority between Mornye and ReZenOnance. */
+    val losslessSourcePriority: LosslessSourcePriority = LosslessSourcePriority.MORNYE_FIRST,
     /** When true, the player also queries installed provider modules in
      *  parallel with the addon; a module hit plays instantly on miss. */
     val preferProviderModules: Boolean = true,
@@ -646,6 +673,10 @@ class SettingsPreferences @Inject constructor(
         val MUSIC_HAPTICS_BATTERY_SAVER = booleanPreferencesKey("lw_music_haptics_battery_saver")
         val USE_LEGACY_TRACK_MENU = booleanPreferencesKey("lw_use_legacy_track_menu")
         val USE_MENU_BLUR = booleanPreferencesKey("lw_use_menu_blur")
+        val DIRECT_LOSSLESS_PLAYBACK = booleanPreferencesKey("lw_direct_lossless_playback")
+        val AUTO_UPGRADE_QUALITY_MID_STREAM = booleanPreferencesKey("lw_auto_upgrade_quality_mid_stream")
+        val REZENONANCE_ENABLED = booleanPreferencesKey("lw_rezenonance_enabled")
+        val LOSSLESS_SOURCE_PRIORITY = stringPreferencesKey("lw_lossless_source_priority")
     }
 
     val settings: Flow<MiscSettings> = dataStore.data
@@ -683,7 +714,15 @@ class SettingsPreferences @Inject constructor(
                 collapsingNavBar = p.readSafely(Keys.COLLAPSING_NAV_BAR) ?: true,
                 pinnedFriends = p.readSafely(Keys.PINNED_FRIENDS) ?: emptySet(),
                 preferLosslessStreaming = p.readSafely(Keys.PREFER_LOSSLESS_STREAMING) ?: true,
-                hiResStart = HiResStart.fromId(p.readSafely(Keys.HI_RES_START), p.readSafely(Keys.AUTO_UPGRADE_HI_RES)),
+                hiResStart = HiResStart.fromId(p.readSafely(Keys.HI_RES_START), p.readSafely(Keys.AUTO_UPGRADE_HI_RES)).let { legacy ->
+                    legacy
+                },
+                directLosslessPlayback = p.readSafely(Keys.DIRECT_LOSSLESS_PLAYBACK)
+                    ?: (HiResStart.fromId(p.readSafely(Keys.HI_RES_START), p.readSafely(Keys.AUTO_UPGRADE_HI_RES)) == HiResStart.DIRECT),
+                autoUpgradeQualityMidStream = p.readSafely(Keys.AUTO_UPGRADE_QUALITY_MID_STREAM)
+                    ?: (HiResStart.fromId(p.readSafely(Keys.HI_RES_START), p.readSafely(Keys.AUTO_UPGRADE_HI_RES)) != HiResStart.NEVER),
+                rezenOnanceEnabled = p.readSafely(Keys.REZENONANCE_ENABLED) ?: true,
+                losslessSourcePriority = LosslessSourcePriority.fromId(p.readSafely(Keys.LOSSLESS_SOURCE_PRIORITY)),
                 preferProviderModules = p.readSafely(Keys.PREFER_PROVIDER_MODULES) ?: true,
                 wifiStreamingQuality = p.readSafely(Keys.WIFI_STREAMING_QUALITY)
                     ?.let(::normalizeStreamingQuality)
@@ -852,12 +891,36 @@ class SettingsPreferences @Inject constructor(
         .map { it.jioSaavnEnabled }
         .stateIn(CoroutineScope(Dispatchers.IO + SupervisorJob()), SharingStarted.Eagerly, true)
 
+    val rezenOnanceEnabled: StateFlow<Boolean> = settings
+        .map { it.rezenOnanceEnabled }
+        .stateIn(CoroutineScope(Dispatchers.IO + SupervisorJob()), SharingStarted.Eagerly, true)
+
+    val losslessSourcePriority: StateFlow<LosslessSourcePriority> = settings
+        .map { it.losslessSourcePriority }
+        .stateIn(CoroutineScope(Dispatchers.IO + SupervisorJob()), SharingStarted.Eagerly, LosslessSourcePriority.MORNYE_FIRST)
+
+    val directLosslessPlayback: StateFlow<Boolean> = settings
+        .map { it.directLosslessPlayback }
+        .stateIn(CoroutineScope(Dispatchers.IO + SupervisorJob()), SharingStarted.Eagerly, true)
+
+    val autoUpgradeQualityMidStream: StateFlow<Boolean> = settings
+        .map { it.autoUpgradeQualityMidStream }
+        .stateIn(CoroutineScope(Dispatchers.IO + SupervisorJob()), SharingStarted.Eagerly, true)
+
     suspend fun setAddonRace(enabled: Boolean) {
         dataStore.edit { it[Keys.ADDON_RACE] = enabled }
     }
 
     suspend fun setJioSaavnEnabled(enabled: Boolean) {
         dataStore.edit { it[Keys.JIOSAAVN_ENABLED] = enabled }
+    }
+
+    suspend fun setRezenOnanceEnabled(enabled: Boolean) {
+        dataStore.edit { it[Keys.REZENONANCE_ENABLED] = enabled }
+    }
+
+    suspend fun setLosslessSourcePriority(priority: LosslessSourcePriority) {
+        dataStore.edit { it[Keys.LOSSLESS_SOURCE_PRIORITY] = priority.id }
     }
 
     suspend fun moveHttpAddon(id: String, offset: Int) {
@@ -1079,7 +1142,33 @@ class SettingsPreferences @Inject constructor(
     }
 
     suspend fun setHiResStart(mode: HiResStart) {
-        dataStore.edit { it[Keys.HI_RES_START] = mode.id }
+        dataStore.edit {
+            it[Keys.HI_RES_START] = mode.id
+            it[Keys.DIRECT_LOSSLESS_PLAYBACK] = mode == HiResStart.DIRECT
+            it[Keys.AUTO_UPGRADE_QUALITY_MID_STREAM] = mode != HiResStart.NEVER
+        }
+    }
+
+    suspend fun setDirectLosslessPlayback(enabled: Boolean) {
+        dataStore.edit {
+            it[Keys.DIRECT_LOSSLESS_PLAYBACK] = enabled
+            val upgradeOn = it[Keys.AUTO_UPGRADE_QUALITY_MID_STREAM] ?: true
+            it[Keys.HI_RES_START] = when {
+                enabled -> HiResStart.DIRECT.id
+                upgradeOn -> HiResStart.FAST.id
+                else -> HiResStart.NEVER.id
+            }
+        }
+    }
+
+    suspend fun setAutoUpgradeQualityMidStream(enabled: Boolean) {
+        dataStore.edit {
+            it[Keys.AUTO_UPGRADE_QUALITY_MID_STREAM] = enabled
+            val directOn = it[Keys.DIRECT_LOSSLESS_PLAYBACK] ?: true
+            if (!directOn) {
+                it[Keys.HI_RES_START] = if (enabled) HiResStart.FAST.id else HiResStart.NEVER.id
+            }
+        }
     }
 
     suspend fun setPreferProviderModules(enabled: Boolean) {
