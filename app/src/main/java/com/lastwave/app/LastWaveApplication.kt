@@ -44,6 +44,7 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
     @Inject lateinit var autoSaveLikedManager: dagger.Lazy<com.lastwave.app.data.download.AutoSaveLikedManager>
     @Inject lateinit var discordPresenceManager: dagger.Lazy<com.lastwave.app.presence.DiscordPresenceManager>
     @Inject lateinit var appLocaleManager: dagger.Lazy<com.lastwave.app.util.AppLocaleManager>
+    @Inject lateinit var mornyeConfigSync: dagger.Lazy<com.lastwave.app.data.lossless.mornye.MornyeConfigSync>
     @Inject lateinit var settingsPreferences: SettingsPreferences
 
     @Volatile private var cacheTrackingImageLoader: ImageLoader? = null
@@ -129,6 +130,10 @@ class LastWaveApplication : Application(), ImageLoaderFactory {
             delay(OPTIONAL_STARTUP_DELAY_MS)
             runCatching { ytMusicHistorySyncManager.get().start() }
                 .onFailure { com.lastwave.app.diagnostics.AppLog.e("LastWaveStartup", "YT history sync startup disabled", it) }
+        }
+        applicationScope.launch(Dispatchers.IO) {
+            delay(OPTIONAL_STARTUP_DELAY_MS)
+            runCatching { mornyeConfigSync.get().getConfig(forceRefresh = false) }
         }
         applicationScope.launch(Dispatchers.IO) {
             delay(OPTIONAL_STARTUP_DELAY_MS)
