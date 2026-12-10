@@ -30,6 +30,9 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import javax.crypto.Cipher
+import javax.crypto.spec.IvParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -55,6 +58,7 @@ class HybridMediaServer @Inject constructor(
         .build()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessions = ConcurrentHashMap<String, Session>()
+    private val deezerSessions = ConcurrentHashMap<String, DeezerSession>()
     private val sessionSequence = AtomicLong(0)
     private val token = UUID.randomUUID().toString().replace("-", "")
     private val dir: File by lazy { File(context.cacheDir, "hybrid_media").apply { mkdirs() } }
@@ -118,10 +122,29 @@ class HybridMediaServer @Inject constructor(
         "http://127.0.0.1:$port/h/$safe.m4a?token=$token"
     }.onFailure { Log.w(TAG, "urlFor failed (${it.javaClass.simpleName})") }.getOrNull()
 
+    /** Registers an encrypted Deezer FLAC stream for transparent Blowfish-CBC-pattern decryption over loopback HTTP. */
+    fun deezerUrlFor(cdnUrl: String, blowfishKey16: ByteArray, cacheName: String): String? = runCatching {
+        if (blowfishKey16.size != 16) return@runCatching null
+        rememberCdnOrigin(cdnUrl)
+        val port = ensureStarted()
+        val safe = cacheName.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        deezerSessions[safe]?.takeIf { it.failed }?.let { deezerSessions.remove(safe)?.release() }
+        if (deezerSessions.size > MAX_SESSIONS) {
+            deezerSessions.values.sortedBy { it.lastUsed }.take(deezerSessions.size - MAX_SESSIONS / 2).forEach {
+                deezerSessions.remove(it.name)?.release()
+            }
+        }
+        val session = deezerSessions.getOrPut(safe) { DeezerSession(safe, cdnUrl, blowfishKey16.copyOf()) }
+        session.touch()
+        session.start()
+        "http://127.0.0.1:$port/dzr/$safe.flac?token=$token"
+    }.onFailure { Log.w(TAG, "deezerUrlFor failed (${it.javaClass.simpleName})") }.getOrNull()
+
     /** Drops the in-memory session and cached bytes for a track (used on playback failure). */
     fun evict(cacheName: String) {
         val safe = cacheName.replace(Regex("[^A-Za-z0-9_-]"), "_")
         sessions.remove(safe)?.release()
+        deezerSessions.remove(safe)?.release()
     }
 
     /** Release the loopback listener and pending network work when this owner is discarded. */
@@ -129,6 +152,8 @@ class HybridMediaServer @Inject constructor(
     internal fun shutdown() {
         sessions.values.forEach { it.release() }
         sessions.clear()
+        deezerSessions.values.forEach { it.release() }
+        deezerSessions.clear()
         server?.stop()
         server = null
         scope.cancel()
@@ -364,19 +389,185 @@ class HybridMediaServer @Inject constructor(
         }
     }
 
+    private inner class DeezerSession(
+        val name: String,
+        private val cdnUrl: String,
+        private val keyBytes: ByteArray,
+    ) {
+        @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
+        private val lock = java.lang.Object()
+        private val sequence = sessionSequence.incrementAndGet()
+        private val file = File(dir, "dzr_${name}_$sequence.flac")
+        private var started = false
+        private var sessionJob: Job? = null
+
+        @Volatile var failed = false
+        @Volatile var done = false
+        @Volatile var total = -1L
+        @Volatile var written = 0L
+        @Volatile var lastUsed = System.currentTimeMillis()
+
+        fun touch() { lastUsed = System.currentTimeMillis() }
+
+        fun start() {
+            synchronized(lock) {
+                if (started) return
+                started = true
+                sessionJob = scope.launch {
+                    try {
+                        run()
+                    } catch (cancelled: CancellationException) {
+                        failed = true
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        failed = true
+                        Log.w(TAG, "DeezerSession failed (${failure.javaClass.simpleName}): ${failure.message}")
+                    } finally {
+                        if (failed) runCatching { file.delete() }
+                        synchronized(lock) { lock.notifyAll() }
+                    }
+                }
+            }
+        }
+
+        fun release() {
+            synchronized(lock) {
+                failed = true
+                sessionJob?.cancel()
+                lock.notifyAll()
+            }
+            runCatching { file.delete() }
+        }
+
+        private suspend fun run() {
+            val keySpec = SecretKeySpec(keyBytes, "Blowfish")
+            val ivSpec = IvParameterSpec(DEEZER_IV)
+            val cipher = Cipher.getInstance("Blowfish/CBC/NoPadding")
+            val req = Request.Builder().url(cdnUrl).get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("Deezer CDN HTTP ${resp.code}")
+                val body = resp.body ?: error("Deezer CDN empty body")
+                val contentLen = body.contentLength()
+                RandomAccessFile(file, "rw").use { out ->
+                    out.setLength(0)
+                    if (contentLen > 0L) {
+                        total = contentLen
+                        synchronized(lock) { lock.notifyAll() }
+                    }
+                    body.byteStream().use { ins ->
+                        val block = ByteArray(DEEZER_BLOCK_BYTES)
+                        var blockIdx = 0L
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            var filled = 0
+                            while (filled < DEEZER_BLOCK_BYTES) {
+                                val r = ins.read(block, filled, DEEZER_BLOCK_BYTES - filled)
+                                if (r < 0) break
+                                filled += r
+                            }
+                            if (filled <= 0) break
+                            if (blockIdx % 3L == 0L && filled == DEEZER_BLOCK_BYTES) {
+                                cipher.init(Cipher.DECRYPT_MODE, keySpec, ivSpec)
+                                cipher.doFinal(block, 0, DEEZER_BLOCK_BYTES, block, 0)
+                            }
+                            out.write(block, 0, filled)
+                            written = out.filePointer
+                            synchronized(lock) { lock.notifyAll() }
+                            blockIdx++
+                        }
+                        if (total <= 0L) {
+                            total = written
+                        }
+                    }
+                }
+            }
+            done = true
+            synchronized(lock) { lock.notifyAll() }
+        }
+
+        fun awaitAvailable(pos: Long): Long {
+            val deadline = System.currentTimeMillis() + READ_WAIT_MS
+            synchronized(lock) {
+                while (true) {
+                    if (failed) throw IOException("deezer session failed")
+                    if (written > pos) return written - pos
+                    if (done && pos >= total) return -1
+                    val left = deadline - System.currentTimeMillis()
+                    if (left <= 0) throw IOException("timed out waiting for deezer bytes")
+                    lock.wait(minOf(left, 1000L))
+                }
+            }
+        }
+
+        fun awaitTotal(): Long {
+            val deadline = System.currentTimeMillis() + READ_WAIT_MS
+            synchronized(lock) {
+                while (total < 0) {
+                    if (failed) throw IOException("deezer session failed")
+                    val left = deadline - System.currentTimeMillis()
+                    if (left <= 0) throw IOException("timed out waiting for deezer size")
+                    lock.wait(minOf(left, 1000L))
+                }
+            }
+            if (failed) throw IOException("deezer session failed")
+            return total
+        }
+
+        fun open(start: Long, length: Long): InputStream {
+            val raf = RandomAccessFile(file, "r")
+            raf.seek(start)
+            var pos = start
+            val end = start + length
+            return object : InputStream() {
+                override fun read(): Int {
+                    val one = ByteArray(1)
+                    return if (read(one, 0, 1) <= 0) -1 else one[0].toInt() and 0xFF
+                }
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (pos >= end) return -1
+                    val avail = awaitAvailable(pos)
+                    if (avail < 0) return -1
+                    val n = raf.read(b, off, minOf(len.toLong(), avail, end - pos).toInt())
+                    if (n > 0) pos += n
+                    return n
+                }
+
+                override fun close() { runCatching { raf.close() } }
+            }
+        }
+    }
+
     private inner class Server : NanoHTTPD("127.0.0.1", 0) {
         override fun serve(session: IHTTPSession): Response {
             val uri = session.uri.orEmpty()
+            val dzrName = Regex("^/dzr/([A-Za-z0-9_-]+)\\.flac$").matchEntire(uri)?.groupValues?.get(1)
+            if (dzrName != null && session.parms["token"] == token) {
+                val s = deezerSessions[dzrName]
+                    ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found")
+                s.touch()
+                val total = try { s.awaitTotal() } catch (e: IOException) {
+                    return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "Stream unavailable")
+                }
+                return serveRanged(session, total, MIME_FLAC) { start, len -> s.open(start, len) }
+            }
             val name = Regex("^/h/([A-Za-z0-9_-]+)\\.m4a$").matchEntire(uri)?.groupValues?.get(1)
-            val ok = name != null && session.parms["token"] == token
-            val s = if (ok) sessions[name] else null
+            val s = if (name != null && session.parms["token"] == token) sessions[name] else null
             if (s == null) return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not found")
             s.touch()
             val total = try { s.awaitTotal() } catch (e: IOException) {
                 return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "Stream unavailable")
             }
-            if (total <= 0) return newFixedLengthResponse(Response.Status.OK, MIME, "")
+            return serveRanged(session, total, MIME) { start, len -> s.open(start, len) }
+        }
 
+        private inline fun serveRanged(
+            session: IHTTPSession,
+            total: Long,
+            mime: String,
+            openStream: (start: Long, length: Long) -> InputStream,
+        ): Response {
+            if (total <= 0) return newFixedLengthResponse(Response.Status.OK, mime, "")
             val range = session.headers["range"]
             var start = 0L
             var end = total - 1
@@ -396,7 +587,7 @@ class HybridMediaServer @Inject constructor(
             val length = end - start + 1
             val response = newFixedLengthResponse(
                 if (range == null) Response.Status.OK else Response.Status.PARTIAL_CONTENT,
-                MIME, s.open(start, length), length,
+                mime, openStream(start, length), length,
             )
             response.addHeader("Accept-Ranges", "bytes")
             if (range != null) response.addHeader("Content-Range", "bytes $start-$end/$total")
@@ -411,6 +602,9 @@ class HybridMediaServer @Inject constructor(
     private companion object {
         const val TAG = "HybridMediaServer"
         const val MIME = "audio/mp4"
+        const val MIME_FLAC = "audio/flac"
+        const val DEEZER_BLOCK_BYTES = 2048
+        val DEEZER_IV = byteArrayOf(0, 1, 2, 3, 4, 5, 6, 7)
         const val PARALLEL = 6
         const val MAX_SESSIONS = 16
         const val READ_WAIT_MS = 30_000L
