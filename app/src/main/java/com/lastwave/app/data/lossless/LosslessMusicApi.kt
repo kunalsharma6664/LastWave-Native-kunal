@@ -8,8 +8,10 @@ import com.lastwave.app.data.addon.AddonClient
 import com.lastwave.app.data.addon.AddonTrack
 import com.lastwave.app.data.addon.AddonStream
 import com.lastwave.app.data.addon.HybridMediaServer
+import com.lastwave.app.data.local.LosslessSourcePriority
 import com.lastwave.app.data.local.SettingsPreferences
 import com.lastwave.app.data.lossless.mornye.MornyeProvider
+import com.lastwave.app.data.lossless.rezenonance.ReZenOnanceProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -102,6 +104,7 @@ class LosslessMusicApi internal constructor(
     private val settingsPreferences: SettingsPreferences,
     private val hybridServer: HybridMediaServer,
     private val mornyeProvider: MornyeProvider?,
+    private val rezenOnanceProvider: ReZenOnanceProvider?,
 ) {
     @Inject
     constructor(
@@ -111,6 +114,7 @@ class LosslessMusicApi internal constructor(
         settingsPreferences: SettingsPreferences,
         hybridServer: HybridMediaServer,
         mornyeProvider: MornyeProvider,
+        rezenOnanceProvider: ReZenOnanceProvider,
     ) : this(
         okHttpClient = okHttpClient,
         moduleManager = moduleManager,
@@ -118,6 +122,7 @@ class LosslessMusicApi internal constructor(
         settingsPreferences = settingsPreferences,
         hybridServer = hybridServer,
         mornyeProvider = mornyeProvider as MornyeProvider?,
+        rezenOnanceProvider = rezenOnanceProvider as ReZenOnanceProvider?,
     )
 
     internal constructor(
@@ -133,6 +138,7 @@ class LosslessMusicApi internal constructor(
         settingsPreferences = settingsPreferences,
         hybridServer = hybridServer,
         mornyeProvider = null,
+        rezenOnanceProvider = null,
     )
 
     private val client = okHttpClient.newBuilder()
@@ -168,9 +174,15 @@ class LosslessMusicApi internal constructor(
 
     fun hasActiveMornyeSources(): Boolean = mornyeProvider?.hasAnyActiveProvider() == true
 
+    fun hasActiveRezenOnance(): Boolean =
+        rezenOnanceProvider != null && runCatching { settingsPreferences.rezenOnanceEnabled.value }.getOrDefault(true)
+
+    fun hasActiveBuiltInLosslessSources(): Boolean =
+        hasActiveMornyeSources() || hasActiveRezenOnance()
+
     /** True while every available lossless backend is cooling down after recent failures. */
     val isCoolingDown: Boolean
-        get() = !hasActiveMornyeSources() && isAddonCoolingDown
+        get() = !hasActiveBuiltInLosslessSources() && isAddonCoolingDown
 
     companion object {
         // Quality presets
@@ -941,9 +953,10 @@ class LosslessMusicApi internal constructor(
         excludedUrls: Set<String>,
         isDownload: Boolean,
     ): LosslessAudioStream? {
-        if (preferredQuality != QUALITY_DOLBY_ATMOS) {
-            val mornyeHit = try {
-                mornyeProvider?.resolveStream(
+        suspend fun tryMornye(): LosslessAudioStream? {
+            if (preferredQuality == QUALITY_DOLBY_ATMOS || mornyeProvider == null) return null
+            val hit = try {
+                mornyeProvider.resolveStream(
                     title = title,
                     artist = artist,
                     expectedDurationSeconds = expectedDurationSeconds,
@@ -955,10 +968,39 @@ class LosslessMusicApi internal constructor(
             } catch (_: Throwable) {
                 null
             }
-            if (mornyeHit != null && mornyeHit.url !in excludedUrls) {
+            return hit?.takeUnless { it.url in excludedUrls }
+        }
+
+        suspend fun tryReZenOnance(): LosslessAudioStream? {
+            if (!hasActiveRezenOnance() || rezenOnanceProvider == null) return null
+            val hit = try {
+                rezenOnanceProvider.resolveStream(
+                    title = title,
+                    artist = artist,
+                    expectedDurationSeconds = expectedDurationSeconds,
+                    preferredQuality = preferredQuality,
+                    excludedUrls = excludedUrls,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                null
+            }
+            return hit?.takeUnless { it.url in excludedUrls }
+        }
+
+        val priority = runCatching { settingsPreferences.losslessSourcePriority.value }
+            .getOrDefault(LosslessSourcePriority.MORNYE_FIRST)
+        val builtInOrder = when (priority) {
+            LosslessSourcePriority.MORNYE_FIRST -> listOf(::tryMornye, ::tryReZenOnance)
+            LosslessSourcePriority.REZENONANCE_FIRST -> listOf(::tryReZenOnance, ::tryMornye)
+        }
+        for (attemptBuiltIn in builtInOrder) {
+            val hit = attemptBuiltIn()
+            if (hit != null) {
                 consecutiveFailures = 0
                 failureCooldownUntilMs = 0L
-                return mornyeHit
+                return hit
             }
         }
         val allCreds = if (isAddonCoolingDown) emptyList() else getAllEnabledCredentials()
@@ -1172,6 +1214,14 @@ class LosslessMusicApi internal constructor(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
+        }
+        if (hasActiveRezenOnance()) {
+            try {
+                rezenOnanceProvider?.warmSearch(title, artist, expectedDurationSeconds)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+            }
         }
         if (isAddonCoolingDown) return@withContext
         val plan = addonSearchPlan(title, artist, expectedAlbum, preferredQuality)
