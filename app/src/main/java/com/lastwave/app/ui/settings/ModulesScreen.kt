@@ -182,7 +182,7 @@ fun ModulesScreen(
                             android.content.Intent(
                                 textContext,
                                 com.lastwave.app.data.lossless.mornye.MornyeSourcesActivity::class.java,
-                            )
+                            ).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
                         )
                     },
                     shape = RoundedCornerShape(20.dp),
