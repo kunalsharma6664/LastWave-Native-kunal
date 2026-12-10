@@ -97,7 +97,7 @@ private data class TidalCandidateItem(
 }
 
 @Singleton
-class LosslessMusicApi internal constructor(
+class LosslessMusicApi private constructor(
     okHttpClient: OkHttpClient,
     private val moduleManager: ModuleManager,
     private val nativeSecrets: NativeSecrets,
@@ -105,6 +105,7 @@ class LosslessMusicApi internal constructor(
     private val hybridServer: HybridMediaServer,
     private val mornyeProvider: MornyeProvider?,
     private val rezenOnanceProvider: ReZenOnanceProvider?,
+    @Suppress("UNUSED_PARAMETER") marker: Boolean,
 ) {
     @Inject
     constructor(
@@ -121,8 +122,9 @@ class LosslessMusicApi internal constructor(
         nativeSecrets = nativeSecrets,
         settingsPreferences = settingsPreferences,
         hybridServer = hybridServer,
-        mornyeProvider = mornyeProvider as MornyeProvider?,
-        rezenOnanceProvider = rezenOnanceProvider as ReZenOnanceProvider?,
+        mornyeProvider = mornyeProvider,
+        rezenOnanceProvider = rezenOnanceProvider,
+        marker = true,
     )
 
     internal constructor(
@@ -139,8 +141,8 @@ class LosslessMusicApi internal constructor(
         hybridServer = hybridServer,
         mornyeProvider = null,
         rezenOnanceProvider = null,
+        marker = true,
     )
-
     private val client = okHttpClient.newBuilder()
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
