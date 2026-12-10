@@ -445,6 +445,8 @@
                     android:host="session-grant" />
             </intent-filter>
         </activity>
+            android:name=".data.lossless.mornye.MornyeSourcesActivity"
+            android:exported="false" />
 
     </application>
 </manifest>
